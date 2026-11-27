@@ -1,0 +1,7 @@
+{
+    "versionCode":  1,
+    "versionName":  "1.0.0",
+    "apkUrl":  "https://github.com/thanhsusan/TroLyAndroid/releases/download/v1.0.0/TroLyAndroid-v1.0.0.apk",
+    "releaseNotes":  "v1.0.0: Phát hành bản đầu tiên trên GitHub TroLyAndroid với Remote Config, Tự cập nhật 1 chạm, Nhận diện khuôn mặt cục bộ, Sổ nhớ SQLite và Kiểm soát Trẻ em + Telegram.",
+    "mandatory":  false
+}

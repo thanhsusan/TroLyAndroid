@@ -1,0 +1,24 @@
+# Never commit signing keys, passwords, local SDK paths, build outputs, or sibling repos
+keystore/
+keystore.properties
+*.jks
+*.keystore
+local.properties
+.gradle/
+.kotlin/
+.idea/
+build/
+*/build/
+*/*/build/
+captures/
+releases/
+*.apk
+*.aab
+*.iml
+.DS_Store
+Thumbs.db
+
+# Separate projects living under c:\AI_ASIS with their own Git repositories
+LichGiaDinhWidget/
+LichGiaDinh-iOS/
+lich-kieng-cu-2027-dinh-mui.ics

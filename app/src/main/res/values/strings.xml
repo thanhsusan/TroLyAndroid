@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ASIS Trợ Lý</string>
+    <string name="notif_channel_name">Trợ lý đang chạy</string>
+    <string name="notif_channel_desc">Duy trì bong bóng trợ lý giọng nói ASIS ở chế độ nền</string>
+    <string name="notif_title">ASIS Trợ Lý đang chạy</string>
+    <string name="notif_ready">Chạm bong bóng để nói</string>
+    <string name="notif_inactive">Chạm bong bóng để kích hoạt micro</string>
+    <string name="accessibility_service_desc">Chỉ theo dõi tên ứng dụng vừa mở để tự động quay về màn hình chính khi bé mở ứng dụng bị cấm hoặc đã hết giờ chơi ở chế độ Trẻ em. Không đọc nội dung màn hình hay dữ liệu cá nhân.</string>
+</resources>
