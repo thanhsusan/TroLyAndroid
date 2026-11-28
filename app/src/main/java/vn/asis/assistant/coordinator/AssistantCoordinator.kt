@@ -1,8 +1,10 @@
 package vn.asis.assistant.coordinator
 
-import android.content.Context
+import android.graphics.Bitmap
 import android.speech.SpeechRecognizer
+import android.util.Base64
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -14,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import vn.asis.assistant.AppContainer
+import vn.asis.assistant.brain.AssistantToolExecutor
 import vn.asis.assistant.overlay.BubbleOverlayController
 import vn.asis.core.brain.ConversationContext
 import vn.asis.core.brain.LlmErrorKind
@@ -25,12 +28,14 @@ import vn.asis.core.common.ChatTurn
 import vn.asis.core.common.Expression
 import vn.asis.core.common.MemberProfile
 import vn.asis.core.voice.SttEvent
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 
 class AssistantCoordinator(
     private val container: AppContainer,
     private val controller: BubbleOverlayController,
     private val scope: CoroutineScope,
+    private val toolExecutor: AssistantToolExecutor? = null,
     private val isMicReady: () -> Boolean,
     private val requestActivation: () -> Unit,
     private val onNotificationTextChanged: (String) -> Unit
@@ -155,13 +160,103 @@ class AssistantCoordinator(
         }
     }
 
-    private suspend fun handleUserText(text: String) {
+    fun startCameraQuestion(capturePhoto: suspend () -> Bitmap?) {
+        val runId = ++activeRunId
+        activeJob?.cancel()
+        sleepJob?.cancel()
+        container.ttsRegistry.stop()
         _state.value = AssistantState.THINKING
+        controller.setInactive(false)
         controller.setExpression(Expression.THINKING)
-        controller.showText("Bạn: $text", 5000L)
-        onNotificationTextChanged("Đang suy nghĩ câu trả lời…")
+        onNotificationTextChanged("Đang mở Camera hỏi bài…")
+        controller.showText("Hãy hướng camera sau vào trang sách hoặc đồ vật cần hỏi…", 5000L)
 
-        val profile = container.profileResolver.currentProfile()
+        activeJob = scope.launch {
+            var capturedBitmap: Bitmap? = null
+            try {
+                delay(800L)
+                capturedBitmap = capturePhoto()
+                if (capturedBitmap == null) {
+                    controller.showText("Không chụp được ảnh từ camera, bạn thử lại nhé", 5000L)
+                    setIdle()
+                    return@launch
+                }
+
+                val jpegBase64 = withContext(Dispatchers.Default) {
+                    encodeBitmapToJpegBase64(capturedBitmap)
+                }
+                capturedBitmap.recycle()
+                capturedBitmap = null
+
+                var question = "Hãy xem bức ảnh này và giải thích hoặc hướng dẫn ngắn gọn bằng tiếng Việt dễ hiểu."
+                if (isMicReady()) {
+                    _state.value = AssistantState.LISTENING
+                    controller.setExpression(Expression.LISTENING)
+                    controller.showText("Đã chụp ảnh! Bạn muốn hỏi gì về ảnh này?", 5000L)
+                    onNotificationTextChanged("Đang nghe câu hỏi về ảnh…")
+
+                    var recognizedText: String? = null
+                    var lastPartialText = ""
+                    val listenCompleted = withTimeoutOrNull(10_000L) {
+                        container.sttProvider.listen(Locale("vi", "VN")).collect { event ->
+                            when (event) {
+                                is SttEvent.Partial -> {
+                                    lastPartialText = event.text
+                                    controller.showText(event.text, 5000L)
+                                }
+                                is SttEvent.RmsChanged -> controller.setRms(event.rmsDb)
+                                is SttEvent.Final -> {
+                                    recognizedText = event.text.trim().ifEmpty { null }
+                                }
+                                is SttEvent.Error -> Unit
+                                SttEvent.Ready -> Unit
+                            }
+                        }
+                        true
+                    }
+                    if (listenCompleted == null && recognizedText == null) {
+                        container.sttProvider.stop()
+                        recognizedText = lastPartialText.trim().ifEmpty { null }
+                    }
+                    if (!recognizedText.isNullOrBlank()) {
+                        question = recognizedText!!
+                    }
+                }
+
+                handleUserText(question, jpegBase64 = jpegBase64)
+            } finally {
+                capturedBitmap?.recycle()
+                withContext(NonCancellable) {
+                    if (activeRunId == runId && _state.value != AssistantState.IDLE && _state.value != AssistantState.INACTIVE) {
+                        setIdle()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun encodeBitmapToJpegBase64(bitmap: Bitmap): String {
+        val maxDim = 1024
+        val w = bitmap.width
+        val h = bitmap.height
+        val scaled = if (w > maxDim || h > maxDim) {
+            val scale = maxDim.toFloat() / maxOf(w, h).toFloat()
+            Bitmap.createScaledBitmap(bitmap, (w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1), true)
+        } else {
+            bitmap
+        }
+        return try {
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } finally {
+            if (scaled !== bitmap) {
+                scaled.recycle()
+            }
+        }
+    }
+
+    private suspend fun buildConversationContext(profile: MemberProfile): ConversationContext {
         val history = container.chatRepository.recentTurns(profile.id, 20)
         val memoryNotes = if (profile.id > 0L) {
             container.memoryDao.notes(profile.id, 15).map { it.content }
@@ -179,16 +274,33 @@ class AssistantCoordinator(
         } else {
             rc.extraChildPromptRules
         }
-        val reply = container.geminiBrain.reply(
-            context = ConversationContext(
-                profile = profile,
-                history = history,
-                memoryNotes = memoryNotes,
-                summary = summaryText,
-                extraPromptRules = extraRules.takeIf { it.isNotBlank() }
-            ),
-            userText = text
+        return ConversationContext(
+            profile = profile,
+            history = history,
+            memoryNotes = memoryNotes,
+            summary = summaryText,
+            extraPromptRules = extraRules.takeIf { it.isNotBlank() }
         )
+    }
+
+    private suspend fun handleUserText(text: String, jpegBase64: String? = null) {
+        _state.value = AssistantState.THINKING
+        controller.setExpression(Expression.THINKING)
+        controller.showText(if (jpegBase64 != null) "📷 $text" else "Bạn: $text", 5000L)
+        onNotificationTextChanged("Đang suy nghĩ câu trả lời…")
+
+        val profile = container.profileResolver.currentProfile()
+        val context = buildConversationContext(profile)
+        val reply = when {
+            jpegBase64 != null -> container.geminiBrain.replyWithImage(context, text, jpegBase64)
+            toolExecutor != null -> container.geminiBrain.replyWithTools(
+                context = context,
+                userText = text,
+                tools = toolExecutor.declarations(),
+                toolExecutor = { call -> toolExecutor.execute(call) }
+            )
+            else -> container.geminiBrain.reply(context, text)
+        }
 
         when (reply) {
             is LlmReply.Text -> {
@@ -352,6 +464,25 @@ class AssistantCoordinator(
             subtitle = "Phụ huynh nhắn: $clean",
             notificationText = "Đang đọc tin nhắn phụ huynh…",
             spokenText = clean
+        )
+    }
+
+    suspend fun remindScheduled(note: String) {
+        val current = _state.value
+        if (current == AssistantState.LISTENING || current == AssistantState.THINKING) {
+            return
+        }
+        if (current == AssistantState.SPEAKING) {
+            container.ttsRegistry.stop()
+        }
+        val profile = container.profileResolver.currentProfile()
+        val msg = "${profile.honorific} ơi, đến giờ hẹn rồi: $note"
+        AsisLog.i("Triggering scheduled voice reminder: $note")
+        speakAndReturnToIdle(
+            expression = Expression.REMINDING,
+            subtitle = "⏰ $note",
+            notificationText = "Nhắc hẹn giờ…",
+            spokenText = msg
         )
     }
 

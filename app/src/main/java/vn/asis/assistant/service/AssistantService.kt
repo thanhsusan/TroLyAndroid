@@ -18,6 +18,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +33,7 @@ import vn.asis.assistant.MainActivity
 import vn.asis.assistant.R
 import vn.asis.assistant.SettingsActivity
 import vn.asis.assistant.appContainer
+import vn.asis.assistant.brain.AssistantToolExecutor
 import vn.asis.assistant.coordinator.AssistantCoordinator
 import vn.asis.assistant.overlay.BubbleOverlayController
 import vn.asis.core.common.AppMode
@@ -41,6 +43,7 @@ import vn.asis.feature.face.FaceScanScheduler
 import vn.asis.feature.face.SingleFrameCamera
 import vn.asis.feature.parental.ChildScreenTimeMonitor
 import vn.asis.feature.parental.LockOverlayController
+import java.time.LocalDate
 
 class AssistantService : LifecycleService() {
 
@@ -48,9 +51,11 @@ class AssistantService : LifecycleService() {
     private lateinit var coordinator: AssistantCoordinator
     private lateinit var lockOverlay: LockOverlayController
     private lateinit var screenTimeMonitor: ChildScreenTimeMonitor
+    private lateinit var singleFrameCamera: SingleFrameCamera
     private lateinit var faceScanScheduler: FaceScanScheduler
     private var telegramPollJob: Job? = null
     private var remoteSyncJob: Job? = null
+    private val reminderJobs = mutableListOf<Job>()
 
     @Volatile
     private var micReady: Boolean = false
@@ -61,6 +66,9 @@ class AssistantService : LifecycleService() {
     @Volatile
     private var assistantEnabledCached: Boolean = true
 
+    @Volatile
+    private var hideStopInNotif: Boolean = false
+
     private var currentNotifText: String = ""
 
     override fun onCreate() {
@@ -69,11 +77,14 @@ class AssistantService : LifecycleService() {
         currentNotifText = getString(R.string.notif_ready)
 
         val container = appContainer
+        singleFrameCamera = SingleFrameCamera(this)
+
         controller = BubbleOverlayController(
             context = this,
             settings = container.settings,
             scope = lifecycleScope,
             onTap = { coordinator.onBubbleTap() },
+            onCameraAsk = { triggerCameraAsk() },
             onOpenSettings = {
                 val intent = Intent(this, SettingsActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -85,10 +96,18 @@ class AssistantService : LifecycleService() {
             }
         )
 
+        val toolExecutor = AssistantToolExecutor(
+            container = container,
+            onScheduleReminder = { minutes, note ->
+                scheduleVoiceReminder(minutes, note)
+            }
+        )
+
         coordinator = AssistantCoordinator(
             container = container,
             controller = controller,
             scope = lifecycleScope,
+            toolExecutor = toolExecutor,
             isMicReady = { micReady && hasRecordAudioPermission() },
             requestActivation = {
                 val actIntent = Intent(this, ActivateActivity::class.java).apply {
@@ -150,11 +169,12 @@ class AssistantService : LifecycleService() {
             pendingFaceDao = container.pendingFaceDao,
             pipeline = container.facePipeline,
             matcher = container.faceMatcher,
-            camera = SingleFrameCamera(this),
+            camera = singleFrameCamera,
             tracker = container.presenceTracker,
             onMemberChanged = { _ ->
                 lifecycleScope.launch {
                     val profile = container.profileResolver.currentProfile()
+                    refreshChildNotifState(profile.mode)
                     if (profile.id > 0L) {
                         coordinator.greet(profile)
                         val fgApp = if (::screenTimeMonitor.isInitialized) {
@@ -177,8 +197,50 @@ class AssistantService : LifecycleService() {
         faceScanScheduler.start()
         startRemoteConfigSync()
         startTelegramCommandPolling()
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val cutoff = LocalDate.now().toEpochDay() - 90L
+                container.usageSessionDao.deleteOlderThan(cutoff)
+                container.chatDao.trim(500)
+            }.onFailure {
+                AsisLog.w("SQLite maintenance failed", it)
+            }
+        }
+        lifecycleScope.launch {
+            refreshChildNotifState(container.profileResolver.currentProfile().mode)
+        }
 
         AsisLog.i("AssistantService created")
+    }
+
+    private fun refreshChildNotifState(mode: AppMode) {
+        val nextHide = mode == AppMode.CHILD
+        if (hideStopInNotif != nextHide) {
+            hideStopInNotif = nextHide
+            updateNotification(currentNotifText)
+        }
+    }
+
+    private fun triggerCameraAsk() {
+        if (!hasCameraPermission()) {
+            controller.showText("Cần cấp quyền Camera trong màn hình chính để dùng Hỏi qua Camera!", 5000L)
+            return
+        }
+        coordinator.startCameraQuestion {
+            singleFrameCamera.capture(this, timeoutMs = 4500L, useBackCamera = true)
+        }
+    }
+
+    private fun scheduleVoiceReminder(minutes: Int, note: String) {
+        val job = lifecycleScope.launch {
+            delay(minutes * 60_000L)
+            if (Settings.canDrawOverlays(this@AssistantService)) {
+                controller.show()
+                coordinator.remindScheduled(note)
+            }
+        }
+        reminderJobs.add(job)
+        job.invokeOnCompletion { reminderJobs.remove(job) }
     }
 
     private fun startRemoteConfigSync() {
@@ -334,15 +396,22 @@ class AssistantService : LifecycleService() {
         AsisLog.i("AssistantService onStartCommand action=$action")
 
         if (action == ACTION_STOP) {
-            assistantEnabledCached = false
-            lifecycleScope.launch {
-                appContainer.settings.setAssistantEnabled(false)
+            val pinVerified = intent?.getBooleanExtra(EXTRA_PIN_VERIFIED, false) == true
+            if (pinVerified) {
+                stopAssistantCompletely()
+            } else {
+                lifecycleScope.launch {
+                    val mode = appContainer.profileResolver.currentProfile().mode
+                    if (mode == AppMode.CHILD) {
+                        AsisLog.i("Blocked ACTION_STOP in CHILD mode without Parent PIN")
+                        controller.show()
+                        controller.showText("Cần mã PIN Phụ huynh trong app để tắt trợ lý!", 5000L)
+                    } else {
+                        stopAssistantCompletely()
+                    }
+                }
             }
-            if (startedForeground) {
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            }
-            stopSelf()
-            return START_NOT_STICKY
+            return START_STICKY
         }
 
         if (!Settings.canDrawOverlays(this)) {
@@ -504,6 +573,17 @@ class AssistantService : LifecycleService() {
         }
     }
 
+    private fun stopAssistantCompletely() {
+        assistantEnabledCached = false
+        lifecycleScope.launch {
+            appContainer.settings.setAssistantEnabled(false)
+        }
+        if (startedForeground) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+        stopSelf()
+    }
+
     private fun updateNotification(text: String) {
         currentNotifText = text
         if (!startedForeground) return
@@ -541,7 +621,7 @@ class AssistantService : LifecycleService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        return NotificationCompat.Builder(this, AsisApplication.SERVICE_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, AsisApplication.SERVICE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_asis)
             .setContentTitle(getString(R.string.notif_title))
             .setContentText(contentText)
@@ -551,8 +631,10 @@ class AssistantService : LifecycleService() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(0, "Nói", listenIntent)
             .addAction(0, "Ẩn/Hiện", toggleIntent)
-            .addAction(0, "Tắt", stopIntent)
-            .build()
+        if (!hideStopInNotif) {
+            builder.addAction(0, "Tắt", stopIntent)
+        }
+        return builder.build()
     }
 
     private fun hasRecordAudioPermission(): Boolean {
@@ -577,6 +659,7 @@ class AssistantService : LifecycleService() {
         const val ACTION_SCAN_FACE = "vn.asis.assistant.action.SCAN_FACE"
         const val ACTION_APP_BLOCKED_REMINDER = "vn.asis.assistant.action.APP_BLOCKED_REMINDER"
         const val EXTRA_APP_LABEL = "extra_app_label"
+        const val EXTRA_PIN_VERIFIED = "extra_pin_verified"
 
         private const val NOTIFICATION_ID = 1001
         private const val TELEGRAM_WELCOME_VERSION = 2

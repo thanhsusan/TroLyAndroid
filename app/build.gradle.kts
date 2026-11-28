@@ -21,8 +21,8 @@ android {
         applicationId = "vn.asis.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     signingConfigs {
@@ -99,4 +99,6 @@ dependencies {
 
     implementation(libs.coroutines.android)
     implementation(libs.okhttp)
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

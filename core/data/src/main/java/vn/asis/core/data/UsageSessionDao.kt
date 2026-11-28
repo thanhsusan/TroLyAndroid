@@ -62,6 +62,15 @@ interface UsageSessionDao {
     )
     suspend fun topAppsSince(sinceDay: Long, limit: Int): List<AppUsageTotal>
 
+    @Query(
+        "SELECT * FROM usage_sessions WHERE dateEpochDay >= :sinceDay " +
+            "ORDER BY dateEpochDay DESC, durationSeconds DESC"
+    )
+    suspend fun sessionsSince(sinceDay: Long): List<UsageSessionEntity>
+
+    @Query("DELETE FROM usage_sessions WHERE dateEpochDay < :cutoffDay")
+    suspend fun deleteOlderThan(cutoffDay: Long)
+
     @Query("DELETE FROM usage_sessions WHERE memberId = :memberId")
     suspend fun deleteByMember(memberId: Long)
 

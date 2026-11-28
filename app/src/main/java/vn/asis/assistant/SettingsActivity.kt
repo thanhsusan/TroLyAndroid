@@ -70,6 +70,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import vn.asis.assistant.service.AsisAppBlockerService
 import vn.asis.assistant.service.AssistantService
+import vn.asis.assistant.ui.settings.PinGateScreen
+import vn.asis.assistant.ui.settings.verifyParentPin
 import vn.asis.assistant.update.UpdateSectionCard
 import vn.asis.core.brain.ConversationContext
 import vn.asis.core.brain.LlmReply
@@ -103,12 +105,12 @@ private fun ParentalSettingsEntry(onBack: () -> Unit) {
     val context = LocalContext.current
     val container = remember { context.appContainer }
     var checkingPin by remember { mutableStateOf(true) }
-    var needsPin by remember { mutableStateOf(false) }
+    var hasCustomPin by remember { mutableStateOf(false) }
     var unlocked by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        needsPin = container.secretStore.hasPin()
-        unlocked = !needsPin
+        hasCustomPin = container.secretStore.hasPin()
+        unlocked = false
         checkingPin = false
     }
 
@@ -118,117 +120,13 @@ private fun ParentalSettingsEntry(onBack: () -> Unit) {
         }
     } else if (!unlocked) {
         PinGateScreen(
-            onVerify = { pin -> container.secretStore.verifyPin(pin) },
+            hasCustomPin = hasCustomPin,
+            onVerify = { pin -> verifyParentPin(container.secretStore, pin) },
             onUnlocked = { unlocked = true },
             onCancel = onBack
         )
     } else {
         SettingsScreen(onBack = onBack)
-    }
-}
-
-@Composable
-private fun PinGateScreen(
-    onVerify: suspend (String) -> Boolean,
-    onUnlocked: () -> Unit,
-    onCancel: () -> Unit
-) {
-    val scope = rememberCoroutineScope()
-    var entered by remember { mutableStateOf("") }
-    var failedCount by remember { mutableIntStateOf(0) }
-    var lockoutUntil by remember { mutableStateOf(0L) }
-    var lockoutRemaining by remember { mutableIntStateOf(0) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(lockoutUntil) {
-        while (lockoutUntil > System.currentTimeMillis()) {
-            lockoutRemaining = (((lockoutUntil - System.currentTimeMillis()) / 1000L) + 1).toInt()
-            delay(500L)
-        }
-        lockoutRemaining = 0
-    }
-
-    fun pressDigit(digit: String) {
-        if (lockoutRemaining > 0) return
-        if (entered.length >= 4) return
-        val next = entered + digit
-        entered = next
-        errorMsg = null
-        if (next.length == 4) {
-            scope.launch {
-                if (onVerify(next)) {
-                    onUnlocked()
-                } else {
-                    failedCount++
-                    entered = ""
-                    if (failedCount >= 5) {
-                        lockoutUntil = System.currentTimeMillis() + 60_000L
-                        failedCount = 0
-                        errorMsg = "Nhập sai 5 lần, tạm khóa 60 giây"
-                    } else {
-                        errorMsg = "Mã PIN không đúng ($failedCount/5)"
-                    }
-                }
-            }
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(
-            text = "Nhập mã PIN Phụ huynh",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold
-        )
-        Spacer(modifier = Modifier.height(12.dp))
-        Text(
-            text = (0 until 4).joinToString("   ") { if (it < entered.length) "●" else "○" },
-            fontSize = 28.sp,
-            color = Color(0xFFEF6C00),
-            fontWeight = FontWeight.Bold
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        if (lockoutRemaining > 0) {
-            Text("Vui lòng chờ ${lockoutRemaining}s để thử lại", color = Color(0xFFC62828))
-        } else if (errorMsg != null) {
-            Text(errorMsg!!, color = Color(0xFFC62828))
-        } else {
-            Text("Nhập 4 chữ số để mở Cài đặt", color = Color(0xFF607D8B))
-        }
-        Spacer(modifier = Modifier.height(24.dp))
-
-        val rows = listOf(
-            listOf("1", "2", "3"),
-            listOf("4", "5", "6"),
-            listOf("7", "8", "9"),
-            listOf("Thoát", "0", "Xóa")
-        )
-        rows.forEach { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                row.forEach { key ->
-                    OutlinedButton(
-                        onClick = {
-                            when (key) {
-                                "Thoát" -> onCancel()
-                                "Xóa" -> if (entered.isNotEmpty()) entered = entered.dropLast(1)
-                                else -> pressDigit(key)
-                            }
-                        },
-                        modifier = Modifier
-                            .width(90.dp)
-                            .height(58.dp)
-                    ) {
-                        Text(key, fontSize = if (key.length == 1) 20.sp else 14.sp)
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(10.dp))
-        }
     }
 }
 
@@ -259,6 +157,8 @@ private fun SettingsScreen(onBack: () -> Unit) {
     var usedSecondsToday by remember { mutableIntStateOf(0) }
     var controlledCount by remember { mutableIntStateOf(0) }
     var instantAppBlockEnabled by remember { mutableStateOf(true) }
+    var strictChildFallbackEnabled by remember { mutableStateOf(true) }
+    var blockSystemSettingsInChildMode by remember { mutableStateOf(false) }
     var accessibilityEnabled by remember { mutableStateOf(AsisAppBlockerService.isServiceEnabled(context)) }
     var showAppPicker by remember { mutableStateOf(false) }
 
@@ -327,6 +227,8 @@ private fun SettingsScreen(onBack: () -> Unit) {
         usedSecondsToday = container.settings.getUsedSecondsToday()
         controlledCount = container.appRuleDao.getControlledPackages().size
         instantAppBlockEnabled = container.settings.instantAppBlockEnabled.first()
+        strictChildFallbackEnabled = container.settings.strictChildFallbackEnabled.first()
+        blockSystemSettingsInChildMode = container.settings.blockSystemSettingsInChildMode.first()
         accessibilityEnabled = AsisAppBlockerService.isServiceEnabled(context)
 
         modelInput = container.settings.geminiModel.first()
@@ -376,6 +278,8 @@ private fun SettingsScreen(onBack: () -> Unit) {
         container.settings.setBlinkReminderMinutes(blinkReminderMin)
         container.settings.setBreakDurationMinutes(breakDurationMin)
         container.settings.setInstantAppBlockEnabled(instantAppBlockEnabled)
+        container.settings.setStrictChildFallbackEnabled(strictChildFallbackEnabled)
+        container.settings.setBlockSystemSettingsInChildMode(blockSystemSettingsInChildMode)
 
         container.settings.setGeminiModel(modelInput)
         container.settings.setUserHonorific(honorificInput)
@@ -770,6 +674,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
                             )
                             OutlinedButton(
                                 onClick = {
+                                    AsisAppBlockerService.allowSystemSettingsTemporarily()
                                     runCatching {
                                         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                                     }.onFailure {
@@ -780,6 +685,48 @@ private fun SettingsScreen(onBack: () -> Unit) {
                                 Text(if (accessibilityEnabled) "Kiểm tra cài đặt Trợ năng" else "Mở cài đặt Trợ năng")
                             }
                         }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Giữ an toàn Trẻ em khi không rõ mặt / che camera", fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "Nếu không nhận ra khuôn mặt người lớn quá 10 phút, tự chuyển về chế độ Trẻ em để không bị né giới hạn.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF546E7A)
+                            )
+                        }
+                        Switch(
+                            checked = strictChildFallbackEnabled,
+                            onCheckedChange = { enabled ->
+                                strictChildFallbackEnabled = enabled
+                                scope.launch { container.settings.setStrictChildFallbackEnabled(enabled) }
+                            }
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Chặn Cài đặt hệ thống & Gỡ ứng dụng ở chế độ Trẻ em", fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "Yêu cầu bật Trợ năng ở trên. Ngăn bé vào Cài đặt Android để tắt quyền hoặc gỡ ASIS.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF546E7A)
+                            )
+                        }
+                        Switch(
+                            checked = blockSystemSettingsInChildMode,
+                            onCheckedChange = { enabled ->
+                                blockSystemSettingsInChildMode = enabled
+                                scope.launch { container.settings.setBlockSystemSettingsInChildMode(enabled) }
+                            }
+                        )
                     }
                 }
             }

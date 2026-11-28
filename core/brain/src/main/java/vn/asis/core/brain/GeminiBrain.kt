@@ -7,6 +7,10 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -75,23 +79,90 @@ class GeminiBrain(
 
     override suspend fun reply(context: ConversationContext, userText: String): LlmReply {
         val systemText = promptBuilder.systemInstruction(context)
-        val turns = promptBuilder.contents(context.history, userText)
+        val contents = toContentPayloads(promptBuilder.contents(context.history, userText))
         val childSafety = if (context.profile.mode != AppMode.ADULT) CHILD_SAFETY_SETTINGS else null
-        return executeWithRetryAndFallback(systemText, turns, childSafety)
+        return executeWithRetryAndFallback(systemText, contents, childSafety)
+    }
+
+    suspend fun replyWithTools(
+        context: ConversationContext,
+        userText: String,
+        tools: List<AssistantToolDeclaration>,
+        toolExecutor: ToolExecutor
+    ): LlmReply {
+        if (tools.isEmpty()) return reply(context, userText)
+        val systemText = promptBuilder.systemInstruction(context)
+        val contents = toContentPayloads(promptBuilder.contents(context.history, userText))
+        val childSafety = if (context.profile.mode != AppMode.ADULT) CHILD_SAFETY_SETTINGS else null
+        val toolPayloads = buildToolPayloads(tools)
+        return executeWithRetryAndFallback(systemText, contents, childSafety, toolPayloads, toolExecutor)
+    }
+
+    suspend fun replyWithImage(
+        context: ConversationContext,
+        userText: String,
+        jpegBase64: String
+    ): LlmReply {
+        val systemText = promptBuilder.systemInstruction(context)
+        val historyContents = toContentPayloads(
+            if (context.history.size > 12) context.history.takeLast(12) else context.history
+        )
+        val imageTurn = ContentPayload(
+            role = "user",
+            parts = listOf(
+                PartPayload(text = userText.trim()),
+                PartPayload(inlineData = InlineDataPayload(mimeType = "image/jpeg", data = jpegBase64))
+            )
+        )
+        val childSafety = if (context.profile.mode != AppMode.ADULT) CHILD_SAFETY_SETTINGS else null
+        return executeWithRetryAndFallback(systemText, historyContents + imageTurn, childSafety)
     }
 
     suspend fun generateText(systemText: String, userText: String): String? {
-        val turns = listOf(ChatTurn(ChatTurn.Role.USER, userText))
-        return when (val result = executeWithRetryAndFallback(systemText, turns, null)) {
+        val contents = toContentPayloads(listOf(ChatTurn(ChatTurn.Role.USER, userText)))
+        return when (val result = executeWithRetryAndFallback(systemText, contents, null)) {
             is LlmReply.Text -> result.text
             is LlmReply.Error -> null
         }
     }
 
+    private fun toContentPayloads(turns: List<ChatTurn>): List<ContentPayload> {
+        return turns.map { turn ->
+            ContentPayload(
+                role = if (turn.role == ChatTurn.Role.USER) "user" else "model",
+                parts = listOf(PartPayload(text = turn.text))
+            )
+        }
+    }
+
+    private fun buildToolPayloads(declarations: List<AssistantToolDeclaration>): List<ToolPayload> {
+        val fnDecls = declarations.map { decl ->
+            val schema = if (decl.parameters.isEmpty()) {
+                null
+            } else {
+                SchemaPayload(
+                    type = "OBJECT",
+                    properties = decl.parameters.associate { p ->
+                        p.name to PropertySchemaPayload(type = p.type, description = p.description)
+                    },
+                    required = decl.parameters.filter { it.required }.map { it.name }
+                )
+            }
+            FunctionDeclarationPayload(
+                name = decl.name,
+                description = decl.description,
+                parameters = schema
+            )
+        }
+        return listOf(ToolPayload(functionDeclarations = fnDecls))
+    }
+
     private suspend fun executeWithRetryAndFallback(
         systemText: String,
-        turns: List<ChatTurn>,
-        safetySettings: List<SafetySetting>?
+        contents: List<ContentPayload>,
+        safetySettings: List<SafetySetting>?,
+        tools: List<ToolPayload>? = null,
+        toolExecutor: ToolExecutor? = null
     ): LlmReply {
         val apiKey = apiKeyProvider()?.trim().orEmpty()
         if (apiKey.isEmpty()) {
@@ -100,11 +171,11 @@ class GeminiBrain(
 
         val primaryModel = modelProvider().trim().ifEmpty { DEFAULT_MODEL }
 
-        var primaryOutcome = callModel(apiKey, primaryModel, systemText, turns, safetySettings)
+        var primaryOutcome = callModel(apiKey, primaryModel, systemText, contents, safetySettings, tools, toolExecutor)
         if (primaryOutcome.shouldRetrySameModel()) {
             AsisLog.i("Retrying Gemini model '$primaryModel' after transient failure")
             delay(800L)
-            primaryOutcome = callModel(apiKey, primaryModel, systemText, turns, safetySettings)
+            primaryOutcome = callModel(apiKey, primaryModel, systemText, contents, safetySettings, tools, toolExecutor)
         }
 
         if (primaryOutcome.reply is LlmReply.Text) {
@@ -122,7 +193,7 @@ class GeminiBrain(
             var lastOutcome = primaryOutcome
             for (candidate in candidates) {
                 AsisLog.i("Primary model '$primaryModel' unavailable (${primaryOutcome.httpCode}), trying fallback '$candidate'")
-                val outcome = callModel(apiKey, candidate, systemText, turns, safetySettings)
+                val outcome = callModel(apiKey, candidate, systemText, contents, safetySettings, tools, toolExecutor)
                 if (outcome.reply is LlmReply.Text) {
                     AsisLog.i("Gemini fallback succeeded with model=$candidate")
                     return outcome.reply
@@ -143,57 +214,123 @@ class GeminiBrain(
         apiKey: String,
         model: String,
         systemText: String,
-        turns: List<ChatTurn>,
-        safetySettings: List<SafetySetting>?
+        initialContents: List<ContentPayload>,
+        safetySettings: List<SafetySetting>?,
+        tools: List<ToolPayload>?,
+        toolExecutor: ToolExecutor?
     ): CallOutcome {
-        val firstAttempt = executeRequest(
-            apiKey = apiKey,
-            model = model,
-            systemText = systemText,
-            turns = turns,
-            safetySettings = safetySettings,
-            includeThinkingConfig = true
-        )
+        var workingContents = initialContents
+        var useThinking = true
+        var useTools = tools != null && toolExecutor != null
 
-        if (firstAttempt is AttemptResult.RetryWithoutThinking) {
-            AsisLog.w("Model '$model' rejected thinkingConfig; retrying without it")
-            return executeRequest(
-                apiKey = apiKey,
-                model = model,
-                systemText = systemText,
-                turns = turns,
-                safetySettings = safetySettings,
-                includeThinkingConfig = false
-            ).toOutcome()
+        for (round in 0 until 3) {
+            val activeTools = if (useTools) tools else null
+            when (
+                val res = executeRequest(
+                    apiKey = apiKey,
+                    model = model,
+                    systemText = systemText,
+                    contents = workingContents,
+                    safetySettings = safetySettings,
+                    includeThinkingConfig = useThinking,
+                    tools = activeTools
+                )
+            ) {
+                is AttemptResult.RetryWithoutThinking -> {
+                    AsisLog.w("Model '$model' rejected thinkingConfig; retrying without it")
+                    useThinking = false
+                    val retry = executeRequest(
+                        apiKey = apiKey,
+                        model = model,
+                        systemText = systemText,
+                        contents = workingContents,
+                        safetySettings = safetySettings,
+                        includeThinkingConfig = false,
+                        tools = activeTools
+                    )
+                    if (retry is AttemptResult.ToolCalls && toolExecutor != null) {
+                        workingContents = appendToolRound(workingContents, retry.modelParts, retry.calls, toolExecutor)
+                        continue
+                    }
+                    return retry.toOutcome()
+                }
+                is AttemptResult.RetryWithoutTools -> {
+                    AsisLog.w("Model '$model' rejected tools schema; retrying plain text")
+                    useTools = false
+                    val retry = executeRequest(
+                        apiKey = apiKey,
+                        model = model,
+                        systemText = systemText,
+                        contents = initialContents,
+                        safetySettings = safetySettings,
+                        includeThinkingConfig = useThinking,
+                        tools = null
+                    )
+                    return retry.toOutcome()
+                }
+                is AttemptResult.ToolCalls -> {
+                    if (toolExecutor == null || round >= 2) {
+                        return CallOutcome(
+                            LlmReply.Error(LlmErrorKind.UNKNOWN, "Vượt quá số lượt gọi công cụ cho phép")
+                        )
+                    }
+                    workingContents = appendToolRound(workingContents, res.modelParts, res.calls, toolExecutor)
+                }
+                is AttemptResult.Done -> return res.outcome
+            }
         }
-        return firstAttempt.toOutcome()
+        return CallOutcome(LlmReply.Error(LlmErrorKind.UNKNOWN, "Không nhận được câu trả lời cuối từ Gemini"))
+    }
+
+    private suspend fun appendToolRound(
+        workingContents: List<ContentPayload>,
+        modelParts: List<PartPayload>,
+        calls: List<FunctionCallPayload>,
+        toolExecutor: ToolExecutor
+    ): List<ContentPayload> {
+        val modelTurn = ContentPayload(role = "model", parts = modelParts)
+        val responseParts = calls.map { fc ->
+            val argMap = fc.args?.entries?.associate { (k, v) ->
+                k to ((v as? JsonPrimitive)?.content ?: v.toString())
+            }.orEmpty()
+            val toolOutput = try {
+                toolExecutor(AssistantToolCall(name = fc.name, args = argMap))
+            } catch (t: Throwable) {
+                AsisLog.w("Tool execution error for ${fc.name}", t)
+                "Lỗi thực thi công cụ: ${t.message ?: "không xác định"}"
+            }
+            PartPayload(
+                functionResponse = FunctionResponsePayload(
+                    name = fc.name,
+                    response = buildJsonObject { put("result", toolOutput) }
+                )
+            )
+        }
+        return workingContents + modelTurn + ContentPayload(role = "user", parts = responseParts)
     }
 
     private suspend fun executeRequest(
         apiKey: String,
         model: String,
         systemText: String,
-        turns: List<ChatTurn>,
+        contents: List<ContentPayload>,
         safetySettings: List<SafetySetting>?,
-        includeThinkingConfig: Boolean
+        includeThinkingConfig: Boolean,
+        tools: List<ToolPayload>?
     ): AttemptResult = withContext(Dispatchers.IO) {
         val payload = GenerateContentRequest(
             systemInstruction = ContentPayload(
                 role = null,
                 parts = listOf(PartPayload(text = systemText))
             ),
-            contents = turns.map { turn ->
-                ContentPayload(
-                    role = if (turn.role == ChatTurn.Role.USER) "user" else "model",
-                    parts = listOf(PartPayload(text = turn.text))
-                )
-            },
+            contents = contents,
             generationConfig = GenerationConfig(
                 temperature = 0.8,
                 maxOutputTokens = 512,
                 thinkingConfig = if (includeThinkingConfig) ThinkingConfig(thinkingBudget = 0) else null
             ),
-            safetySettings = safetySettings
+            safetySettings = safetySettings,
+            tools = tools
         )
 
         val requestBody = json.encodeToString(payload)
@@ -213,6 +350,11 @@ class GeminiBrain(
                     AsisLog.w("Gemini HTTP ${response.code} ($model): $snippet")
                     if (response.code == 400 && includeThinkingConfig && snippet.contains("thinking", ignoreCase = true)) {
                         return@withContext AttemptResult.RetryWithoutThinking
+                    }
+                    if (response.code == 400 && tools != null &&
+                        (snippet.contains("tool", ignoreCase = true) || snippet.contains("function", ignoreCase = true))
+                    ) {
+                        return@withContext AttemptResult.RetryWithoutTools
                     }
                     val kind = when {
                         response.code == 401 || response.code == 403 -> LlmErrorKind.AUTH
@@ -248,11 +390,19 @@ class GeminiBrain(
                     )
                 }
 
-                val text = firstCandidate.content?.parts
-                    ?.mapNotNull { it.text }
-                    ?.joinToString(" ")
-                    ?.trim()
-                    .orEmpty()
+                val candidateParts = firstCandidate.content?.parts.orEmpty()
+                val functionCalls = candidateParts.mapNotNull { it.functionCall }
+                if (functionCalls.isNotEmpty()) {
+                    return@withContext AttemptResult.ToolCalls(
+                        modelParts = candidateParts,
+                        calls = functionCalls
+                    )
+                }
+
+                val text = candidateParts
+                    .mapNotNull { it.text }
+                    .joinToString(" ")
+                    .trim()
 
                 return@withContext if (text.isNotEmpty()) {
                     AttemptResult.Done(CallOutcome(LlmReply.Text(text), response.code))
@@ -286,11 +436,14 @@ class GeminiBrain(
 
     private sealed interface AttemptResult {
         data object RetryWithoutThinking : AttemptResult
+        data object RetryWithoutTools : AttemptResult
+        data class ToolCalls(val modelParts: List<PartPayload>, val calls: List<FunctionCallPayload>) : AttemptResult
         data class Done(val outcome: CallOutcome) : AttemptResult
 
         fun toOutcome(): CallOutcome = when (this) {
             is Done -> outcome
-            RetryWithoutThinking -> CallOutcome(LlmReply.Error(LlmErrorKind.UNKNOWN, "Lỗi cấu hình model"))
+            RetryWithoutThinking, RetryWithoutTools, is ToolCalls ->
+                CallOutcome(LlmReply.Error(LlmErrorKind.UNKNOWN, "Lỗi cấu hình model"))
         }
     }
 
@@ -310,7 +463,33 @@ class GeminiBrain(
         val systemInstruction: ContentPayload? = null,
         val contents: List<ContentPayload>,
         val generationConfig: GenerationConfig? = null,
-        val safetySettings: List<SafetySetting>? = null
+        val safetySettings: List<SafetySetting>? = null,
+        val tools: List<ToolPayload>? = null
+    )
+
+    @Serializable
+    private data class ToolPayload(
+        val functionDeclarations: List<FunctionDeclarationPayload>
+    )
+
+    @Serializable
+    private data class FunctionDeclarationPayload(
+        val name: String,
+        val description: String,
+        val parameters: SchemaPayload? = null
+    )
+
+    @Serializable
+    private data class SchemaPayload(
+        val type: String,
+        val properties: Map<String, PropertySchemaPayload>,
+        val required: List<String> = emptyList()
+    )
+
+    @Serializable
+    private data class PropertySchemaPayload(
+        val type: String,
+        val description: String
     )
 
     @Serializable
@@ -321,7 +500,29 @@ class GeminiBrain(
 
     @Serializable
     private data class PartPayload(
-        val text: String? = null
+        val text: String? = null,
+        val inlineData: InlineDataPayload? = null,
+        val functionCall: FunctionCallPayload? = null,
+        val functionResponse: FunctionResponsePayload? = null,
+        val thoughtSignature: String? = null
+    )
+
+    @Serializable
+    private data class InlineDataPayload(
+        val mimeType: String,
+        val data: String
+    )
+
+    @Serializable
+    private data class FunctionCallPayload(
+        val name: String,
+        val args: JsonObject? = null
+    )
+
+    @Serializable
+    private data class FunctionResponsePayload(
+        val name: String,
+        val response: JsonObject
     )
 
     @Serializable

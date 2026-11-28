@@ -32,6 +32,7 @@ class BubbleOverlayController(
     private val settings: SettingsRepository,
     private val scope: CoroutineScope,
     private val onTap: () -> Unit,
+    private val onCameraAsk: () -> Unit = {},
     private val onOpenSettings: () -> Unit,
     private val onStopAssistant: () -> Unit
 ) {
@@ -395,6 +396,7 @@ class BubbleOverlayController(
             container.addView(tv)
         }
 
+        addItem("📷 Hỏi qua Camera", "#1565C0") { onCameraAsk() }
         addItem("Cài đặt") { onOpenSettings() }
         addItem("Ẩn 30 phút") {
             hiddenTemporarily = true

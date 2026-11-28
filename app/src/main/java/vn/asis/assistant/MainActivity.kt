@@ -55,7 +55,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import vn.asis.assistant.service.AsisAppBlockerService
 import vn.asis.assistant.service.AssistantService
+import vn.asis.assistant.ui.settings.PinVerifyDialog
+import vn.asis.assistant.ui.settings.verifyParentPin
 import vn.asis.assistant.update.UpdateSectionCard
 import vn.asis.core.common.AppMode
 import vn.asis.core.common.AsisLog
@@ -122,6 +125,8 @@ private fun SetupScreen() {
 
     var snapshot by remember { mutableStateOf(DiagnosticSnapshot()) }
     var refreshTick by remember { mutableIntStateOf(0) }
+    var showStopPinDialog by remember { mutableStateOf(false) }
+    var hasCustomPin by remember { mutableStateOf(false) }
 
     fun triggerRefresh() {
         refreshTick++
@@ -204,17 +209,40 @@ private fun SetupScreen() {
 
         val sttDetail = container.sttProvider.checkVietnameseSupport()
         snapshot = snapshot.copy(sttSupportDetail = sttDetail)
+        hasCustomPin = container.secretStore.hasPin()
         AsisLog.i(
             "Diag refresh: ttsAvailable=$ttsOk status=$ttsCode stt=$sttOk usage=$usage key=$keyOk members=$memberCount embs=$embCount"
         )
     }
 
     fun launchSafe(intent: Intent, fallbackMsg: String) {
+        AsisAppBlockerService.allowSystemSettingsTemporarily()
         try {
             context.startActivity(intent)
         } catch (_: Throwable) {
             Toast.makeText(context, fallbackMsg, Toast.LENGTH_SHORT).show()
         }
+    }
+
+    fun performStopAssistant() {
+        scope.launch { container.settings.setAssistantEnabled(false) }
+        context.startService(
+            AssistantService.intent(context, AssistantService.ACTION_STOP)
+                .putExtra(AssistantService.EXTRA_PIN_VERIFIED, true)
+        )
+    }
+
+    if (showStopPinDialog) {
+        PinVerifyDialog(
+            title = "Nhập PIN để tắt trợ lý",
+            hasCustomPin = hasCustomPin,
+            onVerify = { pin -> verifyParentPin(container.secretStore, pin) },
+            onVerified = {
+                showStopPinDialog = false
+                performStopAssistant()
+            },
+            onDismiss = { showStopPinDialog = false }
+        )
     }
 
     Scaffold(
@@ -289,8 +317,11 @@ private fun SetupScreen() {
 
                 OutlinedButton(
                     onClick = {
-                        scope.launch { container.settings.setAssistantEnabled(false) }
-                        context.startService(AssistantService.intent(context, AssistantService.ACTION_STOP))
+                        if (snapshot.activeMode == AppMode.CHILD) {
+                            showStopPinDialog = true
+                        } else {
+                            performStopAssistant()
+                        }
                     },
                     enabled = serviceRunning,
                     modifier = Modifier.weight(1f)
@@ -363,6 +394,7 @@ private fun SetupScreen() {
                 },
                 primaryButtonText = if (snapshot.batteryIgnored) "Xem lại" else "Tắt giới hạn"
             ) {
+                AsisAppBlockerService.allowSystemSettingsTemporarily()
                 val req = Intent(
                     Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                     Uri.parse("package:${context.packageName}")
@@ -430,6 +462,7 @@ private fun SetupScreen() {
                 },
                 primaryButtonText = if (snapshot.usageGranted) "Kiểm tra" else "Cấp quyền"
             ) {
+                AsisAppBlockerService.allowSystemSettingsTemporarily()
                 try {
                     context.startActivity(UsagePermissionHelper.usageAccessSettingsIntent(context))
                 } catch (_: Throwable) {

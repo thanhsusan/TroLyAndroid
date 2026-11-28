@@ -1,9 +1,12 @@
 package vn.asis.assistant
 
 import android.app.usage.UsageStatsManager
+import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,6 +17,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -28,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,10 +42,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import vn.asis.core.data.AppUsageTotal
 import vn.asis.core.data.DailyUsageTotal
 import vn.asis.feature.parental.UsagePermissionHelper
+import java.io.File
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
@@ -60,8 +68,10 @@ class UsageStatsActivity : ComponentActivity() {
 private fun UsageStatsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val container = remember { context.appContainer }
+    val scope = rememberCoroutineScope()
 
     var todayControlledSec by remember { mutableIntStateOf(0) }
+    var isExporting by remember { mutableStateOf(false) }
     var dailyTotals by remember { mutableStateOf<List<DailyUsageTotal>>(emptyList()) }
     var topAsisApps by remember { mutableStateOf<List<AppUsageTotal>>(emptyList()) }
     var topSystemApps24h by remember { mutableStateOf<List<AppUsageTotal>>(emptyList()) }
@@ -144,6 +154,61 @@ private fun UsageStatsScreen(onBack: () -> Unit) {
                     Text("Hôm nay (app kiểm soát Chế độ Trẻ em): ${formatDuration(todayControlledSec)}")
                     Text("Hôm nay (ASIS ghi nhận tổng): ${formatDuration(todayTotalRecordedSec)}")
                     Text("7 ngày gần nhất (ASIS ghi nhận): ${formatDuration(sevenDayTotalSec)}")
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Button(
+                        enabled = !isExporting,
+                        onClick = {
+                            scope.launch {
+                                isExporting = true
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val sinceDay = LocalDate.now().toEpochDay() - 6L
+                                        val rows = container.usageSessionDao.sessionsSince(sinceDay)
+                                        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                        val csvFile = File(exportDir, "asis-usage-7days.csv")
+                                        val sb = StringBuilder()
+                                        sb.append("Ngay,UngDung,Package,SoPhut,SoGiay\n")
+                                        val fmt = DateTimeFormatter.ISO_LOCAL_DATE
+                                        for (row in rows) {
+                                            val dateStr = LocalDate.ofEpochDay(row.dateEpochDay).format(fmt)
+                                            sb.append(csvCell(dateStr)).append(',')
+                                                .append(csvCell(row.appLabel)).append(',')
+                                                .append(csvCell(row.packageName)).append(',')
+                                                .append(row.durationSeconds / 60).append(',')
+                                                .append(row.durationSeconds).append('\n')
+                                        }
+                                        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+                                        csvFile.writeBytes(bom + sb.toString().toByteArray(Charsets.UTF_8))
+                                        csvFile
+                                    }
+                                }
+                                isExporting = false
+                                res.fold(
+                                    onSuccess = { file ->
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            file
+                                        )
+                                        val share = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/csv"
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            putExtra(Intent.EXTRA_SUBJECT, "ASIS Bao cao su dung 7 ngay")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(share, "Chia sẻ báo cáo CSV"))
+                                    },
+                                    onFailure = {
+                                        Toast.makeText(context, "Không xuất được CSV: ${it.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00796B)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isExporting) "Đang tạo file CSV…" else "📤 Xuất báo cáo CSV (7 ngày)")
+                    }
                 }
             }
 
@@ -252,6 +317,11 @@ private fun AppUsageRow(rank: Int, item: AppUsageTotal, maxSec: Int) {
             modifier = Modifier.fillMaxWidth()
         )
     }
+}
+
+private fun csvCell(raw: String): String {
+    val escaped = raw.replace("\"", "\"\"")
+    return "\"$escaped\""
 }
 
 private fun formatDuration(totalSeconds: Int): String {

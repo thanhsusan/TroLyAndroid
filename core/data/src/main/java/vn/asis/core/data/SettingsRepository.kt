@@ -52,6 +52,8 @@ class SettingsRepository(context: Context) {
     val telegramWelcomeVersion: Flow<Int> = store.data.map { it[KEY_TELEGRAM_WELCOME_VERSION] ?: 0 }
     val remoteReportIntervalMin: Flow<Int> = store.data.map { it[KEY_REMOTE_REPORT_INTERVAL_MIN] ?: DEFAULT_REMOTE_REPORT_INTERVAL_MIN }
     val instantAppBlockEnabled: Flow<Boolean> = store.data.map { it[KEY_INSTANT_APP_BLOCK_ENABLED] ?: true }
+    val strictChildFallbackEnabled: Flow<Boolean> = store.data.map { it[KEY_STRICT_CHILD_FALLBACK] ?: true }
+    val blockSystemSettingsInChildMode: Flow<Boolean> = store.data.map { it[KEY_BLOCK_SYSTEM_SETTINGS] ?: false }
     val remoteConfigUrl: Flow<String> = store.data.map {
         it[KEY_REMOTE_CONFIG_URL]?.takeIf { url -> url.isNotBlank() } ?: DEFAULT_REMOTE_CONFIG_URL
     }
@@ -161,6 +163,14 @@ class SettingsRepository(context: Context) {
 
     suspend fun setInstantAppBlockEnabled(enabled: Boolean) {
         store.edit { it[KEY_INSTANT_APP_BLOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setStrictChildFallbackEnabled(enabled: Boolean) {
+        store.edit { it[KEY_STRICT_CHILD_FALLBACK] = enabled }
+    }
+
+    suspend fun setBlockSystemSettingsInChildMode(enabled: Boolean) {
+        store.edit { it[KEY_BLOCK_SYSTEM_SETTINGS] = enabled }
     }
 
     suspend fun setRemoteConfigUrl(url: String) {
@@ -290,6 +300,8 @@ class SettingsRepository(context: Context) {
         private val KEY_TELEGRAM_WELCOME_VERSION = intPreferencesKey("telegram_welcome_version")
         private val KEY_REMOTE_REPORT_INTERVAL_MIN = intPreferencesKey("remote_report_interval_min")
         private val KEY_INSTANT_APP_BLOCK_ENABLED = booleanPreferencesKey("instant_app_block_enabled")
+        private val KEY_STRICT_CHILD_FALLBACK = booleanPreferencesKey("strict_child_fallback")
+        private val KEY_BLOCK_SYSTEM_SETTINGS = booleanPreferencesKey("block_system_settings_child")
         private val KEY_USED_SECONDS_TODAY = intPreferencesKey("used_seconds_today")
         private val KEY_USED_EPOCH_DAY = longPreferencesKey("used_epoch_day")
         private val KEY_REMOTE_CONFIG_URL = stringPreferencesKey("remote_config_url")

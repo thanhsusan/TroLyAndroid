@@ -31,25 +31,27 @@ class SingleFrameCamera(context: Context) {
     private val appContext = context.applicationContext
     private val cameraManager = appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val frontCameraId: String? = findFrontCameraId()
+    private val frontCameraId: String? = findCameraId(CameraCharacteristics.LENS_FACING_FRONT)
+    private val backCameraId: String? = findCameraId(CameraCharacteristics.LENS_FACING_BACK)
 
     @Volatile
     private var frontCameraBusy: Boolean = false
+
+    @Volatile
+    private var backCameraBusy: Boolean = false
 
     @Volatile
     private var callbackRegistered: Boolean = false
 
     private val availabilityCallback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraAvailable(cameraId: String) {
-            if (cameraId == frontCameraId) {
-                frontCameraBusy = false
-            }
+            if (cameraId == frontCameraId) frontCameraBusy = false
+            if (cameraId == backCameraId) backCameraBusy = false
         }
 
         override fun onCameraUnavailable(cameraId: String) {
-            if (cameraId == frontCameraId) {
-                frontCameraBusy = true
-            }
+            if (cameraId == frontCameraId) frontCameraBusy = true
+            if (cameraId == backCameraId) backCameraBusy = true
         }
     }
 
@@ -58,22 +60,30 @@ class SingleFrameCamera(context: Context) {
     }
 
     private fun registerAvailability() {
-        val id = frontCameraId ?: return
+        if (frontCameraId == null && backCameraId == null) return
         val mgr = cameraManager ?: return
         if (callbackRegistered) return
         runCatching {
             mgr.registerAvailabilityCallback(availabilityCallback, mainHandler)
             callbackRegistered = true
-            AsisLog.i("SingleFrameCamera monitoring front cameraId=$id")
+            AsisLog.i("SingleFrameCamera monitoring front=$frontCameraId back=$backCameraId")
         }.onFailure {
             AsisLog.w("Failed to register camera availability callback", it)
         }
     }
 
-    suspend fun capture(owner: LifecycleOwner, timeoutMs: Long = 4000L): Bitmap? {
+    suspend fun capture(
+        owner: LifecycleOwner,
+        timeoutMs: Long = 4000L,
+        useBackCamera: Boolean = false
+    ): Bitmap? {
         registerAvailability()
-        if (frontCameraBusy) {
-            AsisLog.i("Face scan skipped: camera busy")
+        if (!useBackCamera && frontCameraBusy) {
+            AsisLog.i("Face scan skipped: front camera busy")
+            return null
+        }
+        if (useBackCamera && backCameraBusy) {
+            AsisLog.i("Back camera capture skipped: camera busy")
             return null
         }
 
@@ -91,9 +101,13 @@ class SingleFrameCamera(context: Context) {
             val boundAnalysis = withContext(Dispatchers.Main) {
                 val p = ProcessCameraProvider.getInstance(appContext).await(appContext)
                 provider = p
-                if (!p.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
-                    AsisLog.w("Device has no front camera")
-                    return@withContext null
+                val selector = when {
+                    useBackCamera && p.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
+                    p.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
+                    else -> {
+                        AsisLog.w("Device has no suitable camera (useBackCamera=$useBackCamera)")
+                        return@withContext null
+                    }
                 }
 
                 val imgAnalysis = ImageAnalysis.Builder()
@@ -134,7 +148,7 @@ class SingleFrameCamera(context: Context) {
                 }
 
                 analysis = imgAnalysis
-                p.bindToLifecycle(owner, CameraSelector.DEFAULT_FRONT_CAMERA, imgAnalysis)
+                p.bindToLifecycle(owner, selector, imgAnalysis)
                 imgAnalysis
             }
 
@@ -168,12 +182,12 @@ class SingleFrameCamera(context: Context) {
         }
     }
 
-    private fun findFrontCameraId(): String? {
+    private fun findCameraId(lensFacing: Int): String? {
         val mgr = cameraManager ?: return null
         return runCatching {
             mgr.cameraIdList.firstOrNull { id ->
                 val facing = mgr.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)
-                facing == CameraCharacteristics.LENS_FACING_FRONT
+                facing == lensFacing
             }
         }.getOrNull()
     }

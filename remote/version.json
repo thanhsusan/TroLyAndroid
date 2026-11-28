@@ -1,7 +1,7 @@
 {
-    "versionCode":  1,
-    "versionName":  "1.0.0",
-    "apkUrl":  "https://github.com/thanhsusan/TroLyAndroid/releases/download/v1.0.0/TroLyAndroid-v1.0.0.apk",
-    "releaseNotes":  "v1.0.0: Phát hành bản đầu tiên trên GitHub TroLyAndroid với Remote Config, Tự cập nhật 1 chạm, Nhận diện khuôn mặt cục bộ, Sổ nhớ SQLite và Kiểm soát Trẻ em + Telegram.",
+    "versionCode":  2,
+    "versionName":  "1.1.0",
+    "apkUrl":  "https://github.com/thanhsusan/TroLyAndroid/releases/download/v1.1.0/TroLyAndroid-v1.1.0.apk",
+    "releaseNotes":  "v1.1.0: Siết chặt bảo mật Trẻ em (PIN mặc định 0000, chặn tắt trợ lý ở chế độ Trẻ em, giữ an toàn khi che camera, tùy chọn khóa Cài đặt hệ thống); Nâng cấp AI với Gia sư Camera Vision và Function Calling; Thêm xuất CSV Thống kê 7 ngày, tự dọn SQLite 90 ngày, bộ Unit Tests \u0026 GitHub Actions CI.",
     "mandatory":  false
 }

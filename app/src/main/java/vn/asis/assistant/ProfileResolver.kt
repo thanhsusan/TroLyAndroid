@@ -33,6 +33,17 @@ class ProfileResolver(
 
         val recognitionEnabled = settings.faceRecognitionEnabled.first()
         if (recognitionEnabled && embeddingDao.countAll() > 0) {
+            val strictChild = settings.strictChildFallbackEnabled.first()
+            val hasChildMember = memberDao.getAll().any { it.role == AppMode.CHILD.name }
+            if (strictChild && (hasChildMember || settings.testMode.first() == AppMode.CHILD)) {
+                return MemberProfile(
+                    id = -1L,
+                    name = "Khách (An toàn Trẻ em)",
+                    honorific = "bạn",
+                    assistantSelfPronoun = "mình",
+                    mode = AppMode.CHILD
+                )
+            }
             return MemberProfile(
                 id = -1L,
                 name = "Khách",

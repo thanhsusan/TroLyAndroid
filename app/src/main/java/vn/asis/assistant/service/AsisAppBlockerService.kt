@@ -45,15 +45,30 @@ class AsisAppBlockerService : AccessibilityService() {
                 }
 
                 if (pkg == packageName || pkg in IGNORED_PACKAGES) return@launch
-                if (!container.settings.instantAppBlockEnabled.first()) return@launch
                 val profile = container.profileResolver.currentProfile()
                 if (profile.mode != AppMode.CHILD) return@launch
+
+                val now = System.currentTimeMillis()
+                if (pkg in PROTECTED_SETTINGS_PACKAGES) {
+                    val blockSettings = container.settings.blockSystemSettingsInChildMode.first()
+                    if (blockSettings && now > allowSystemSettingsUntilMs) {
+                        performGlobalAction(GLOBAL_ACTION_HOME)
+                        AsisLog.i("AsisAppBlockerService blocked protected system package=$pkg in CHILD mode")
+                        if (now - lastRemindAtMs >= REMIND_COOLDOWN_MS) {
+                            lastRemindAtMs = now
+                            triggerReminder("Cài đặt hệ thống")
+                        }
+                        return@launch
+                    }
+                    return@launch
+                }
+
+                if (!container.settings.instantAppBlockEnabled.first()) return@launch
 
                 val rc = container.remoteConfigManager.config.value
                 val isRemotelyBlocked = pkg in rc.remoteBlockedPackages
                 val rule = container.appRuleDao.getRule(pkg)
 
-                val now = System.currentTimeMillis()
                 if (isRemotelyBlocked || (rule != null && rule.controlled && rule.dailyLimitMin == RULE_FORBIDDEN)) {
                     performGlobalAction(GLOBAL_ACTION_HOME)
                     val blockedLabel = rule?.appLabel ?: pkg
@@ -114,9 +129,21 @@ class AsisAppBlockerService : AccessibilityService() {
         const val RULE_FORBIDDEN = -1
         private const val REMIND_COOLDOWN_MS = 6_000L
 
+        @Volatile
+        private var allowSystemSettingsUntilMs: Long = 0L
+
+        fun allowSystemSettingsTemporarily(durationMs: Long = 120_000L) {
+            allowSystemSettingsUntilMs = System.currentTimeMillis() + durationMs
+        }
+
+        private val PROTECTED_SETTINGS_PACKAGES = setOf(
+            "com.android.settings",
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller"
+        )
+
         private val IGNORED_PACKAGES = setOf(
             "com.android.systemui",
-            "com.android.settings",
             "com.android.launcher",
             "com.android.launcher3",
             "com.google.android.inputmethod.latin"

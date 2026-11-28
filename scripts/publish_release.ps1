@@ -30,9 +30,9 @@ $content = $content -replace 'versionCode = \d+', "versionCode = $VersionCode"
 $content = $content -replace 'versionName = "[^"]+"', "versionName = `"$VersionName`""
 [System.IO.File]::WriteAllText($gradleFile, $content, [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "=== 2. Build Release APK da ky ===" -ForegroundColor Cyan
-& $gradlew :app:assembleRelease --console=plain
-if ($LASTEXITCODE -ne 0) { throw "Gradle assembleRelease that bai!" }
+Write-Host "=== 2. Chay Unit Tests & Build Release APK da ky ===" -ForegroundColor Cyan
+& $gradlew testDebugUnitTest :app:assembleRelease --console=plain
+if ($LASTEXITCODE -ne 0) { throw "Gradle test/assembleRelease that bai!" }
 
 $releaseApk = Join-Path $root "app\build\outputs\apk\release\app-release.apk"
 if (-not (Test-Path $releaseApk)) { throw "Khong tim thay $releaseApk" }

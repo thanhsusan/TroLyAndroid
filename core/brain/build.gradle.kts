@@ -27,4 +27,5 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.serialization.json)
     implementation(libs.okhttp)
+    testImplementation(libs.junit)
 }

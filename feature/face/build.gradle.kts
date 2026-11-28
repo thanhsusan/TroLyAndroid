@@ -34,4 +34,6 @@ dependencies {
     api(libs.camera.view)
     api(libs.mlkit.face)
     api(libs.tflite)
+    testImplementation(libs.junit)
+    testImplementation(libs.coroutines.test)
 }
