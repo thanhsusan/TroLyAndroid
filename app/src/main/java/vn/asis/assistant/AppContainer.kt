@@ -1,7 +1,11 @@
 package vn.asis.assistant
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.flow.first
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import vn.asis.assistant.memory.MemoryManager
 import vn.asis.assistant.update.AppUpdateManager
@@ -73,9 +77,60 @@ class AppContainer(context: Context) {
             .build()
     }
 
+    val geminiHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(28, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+            .build()
+    }
+
+    val ttsHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .connectionPool(ConnectionPool(2, 20, TimeUnit.SECONDS))
+            .build()
+    }
+
+    val backgroundHttpClient: OkHttpClient by lazy {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 8
+            maxRequestsPerHost = 4
+        }
+        OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+            .build()
+    }
+
+    fun isNetworkAvailable(): Boolean {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    fun onNetworkChanged() {
+        geminiHttpClient.connectionPool.evictAll()
+        ttsHttpClient.connectionPool.evictAll()
+        backgroundHttpClient.connectionPool.evictAll()
+    }
+
     val remoteConfigManager: RemoteConfigManager by lazy {
         RemoteConfigManager(
-            client = okHttpClient,
+            client = backgroundHttpClient,
             settings = settings
         )
     }
@@ -90,7 +145,7 @@ class AppContainer(context: Context) {
 
     val remoteReportSender: RemoteReportSender by lazy {
         RemoteReportSender(
-            client = okHttpClient,
+            client = backgroundHttpClient,
             settings = settings,
             secretStore = secretStore
         )
@@ -100,7 +155,7 @@ class AppContainer(context: Context) {
 
     val geminiBrain: GeminiBrain by lazy {
         GeminiBrain(
-            client = okHttpClient,
+            client = geminiHttpClient,
             apiKeyProvider = { secretStore.get(SecretStore.GEMINI_API_KEY) },
             modelProvider = {
                 val rc = remoteConfigManager.config.value
@@ -134,7 +189,7 @@ class AppContainer(context: Context) {
     val fptTts: FptAiTtsProvider by lazy {
         FptAiTtsProvider(
             context = appContext,
-            client = okHttpClient,
+            client = ttsHttpClient,
             apiKeyProvider = { secretStore.get(SecretStore.FPT_API_KEY) },
             defaultVoiceProvider = { settings.ttsVoice.first() },
             speechRateProvider = { settings.speechRate.first() }

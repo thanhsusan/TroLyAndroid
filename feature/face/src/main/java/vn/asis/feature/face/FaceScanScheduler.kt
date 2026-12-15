@@ -11,6 +11,7 @@ import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -38,6 +39,7 @@ class FaceScanScheduler(
     private val matcher: FaceMatcher,
     private val camera: SingleFrameCamera,
     private val tracker: PresenceTracker,
+    private val isAssistantBusy: () -> Boolean = { false },
     private val onMemberChanged: (Long) -> Unit
 ) {
 
@@ -53,7 +55,7 @@ class FaceScanScheduler(
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent?.action != Intent.ACTION_USER_PRESENT) return
             unlockJob?.cancel()
-            unlockJob = scope.launch {
+            unlockJob = scope.launch(Dispatchers.Default) {
                 delay(1200L)
                 scanNow(reason = "unlock", force = false)
             }
@@ -76,7 +78,7 @@ class FaceScanScheduler(
         }
 
         periodicJob?.cancel()
-        periodicJob = scope.launch {
+        periodicJob = scope.launch(Dispatchers.Default) {
             while (isActive) {
                 val intervalMin = settings.faceScanIntervalMin.first().coerceAtLeast(1)
                 delay(intervalMin * 60_000L)
@@ -87,6 +89,9 @@ class FaceScanScheduler(
     }
 
     suspend fun scanNow(reason: String, force: Boolean = false) {
+        if (!force && isAssistantBusy()) {
+            return
+        }
         if (!force && !settings.faceRecognitionEnabled.first()) {
             return
         }
@@ -121,7 +126,13 @@ class FaceScanScheduler(
                 return
             }
 
-            val sample = pipeline.process(bitmap)
+            val sample = try {
+                pipeline.process(bitmap)
+            } finally {
+                if (!bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
+            }
             val elapsed = SystemClock.elapsedRealtime() - startMs
 
             if (sample == null || !sample.faceFound) {

@@ -1,6 +1,8 @@
 package vn.asis.feature.face
 
 import android.graphics.Bitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -14,26 +16,28 @@ class FacePipeline(
     suspend fun process(bitmap: Bitmap): FaceSample? {
         val targetSize = embedder.inputSize()
         val face = detector.detectLargest(bitmap) ?: return null
-        val aligned = FaceAligner.align(bitmap, face, targetSize)
-        return try {
-            val meanLuma = computeMeanLuma(aligned)
-            val embedding = embedder.embed(aligned)
-            val thumbBytes = ByteArrayOutputStream().use { out ->
-                aligned.compress(Bitmap.CompressFormat.JPEG, 80, out)
-                out.toByteArray()
+        return withContext(Dispatchers.Default) {
+            val aligned = FaceAligner.align(bitmap, face, targetSize)
+            try {
+                val meanLuma = computeMeanLuma(aligned)
+                val embedding = embedder.embed(aligned)
+                val thumbBytes = ByteArrayOutputStream().use { out ->
+                    aligned.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                    out.toByteArray()
+                }
+                val quality = face.boundingBox.width().toFloat() / bitmap.width.coerceAtLeast(1).toFloat()
+                FaceSample(
+                    embedding = embedding,
+                    meanLuma = meanLuma,
+                    quality = quality,
+                    eulerY = face.headEulerAngleY,
+                    eulerZ = face.headEulerAngleZ,
+                    faceFound = true,
+                    thumbnailJpeg = thumbBytes
+                )
+            } finally {
+                aligned.recycle()
             }
-            val quality = face.boundingBox.width().toFloat() / bitmap.width.coerceAtLeast(1).toFloat()
-            FaceSample(
-                embedding = embedding,
-                meanLuma = meanLuma,
-                quality = quality,
-                eulerY = face.headEulerAngleY,
-                eulerZ = face.headEulerAngleZ,
-                faceFound = true,
-                thumbnailJpeg = thumbBytes
-            )
-        } finally {
-            aligned.recycle()
         }
     }
 

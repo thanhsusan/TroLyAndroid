@@ -2,7 +2,10 @@ package vn.asis.core.voice.cloud
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -13,18 +16,23 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import vn.asis.core.common.AsisLog
 import vn.asis.core.voice.TtsProvider
 import vn.asis.core.voice.TtsResult
 import vn.asis.core.voice.VoiceOption
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 
 class FptAiTtsProvider(
@@ -35,14 +43,42 @@ class FptAiTtsProvider(
     private val speechRateProvider: suspend () -> Float = { 1.0f }
 ) : TtsProvider {
 
-    private val cacheDir = File(context.applicationContext.cacheDir, "tts_cache").apply { mkdirs() }
+    private val appContext = context.applicationContext
+    private val cacheDir = File(appContext.cacheDir, "tts_cache").apply { mkdirs() }
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val json = Json { ignoreUnknownKeys = true }
 
     @Volatile
     private var activePlayer: MediaPlayer? = null
 
+    @Volatile
+    private var activeFocusRequest: AudioFocusRequest? = null
+
     override val id: String = PROVIDER_ID
     override val displayName: String = "FPT.AI (Giọng miền Nam)"
+
+    private fun acquireAudioFocus() {
+        val am = audioManager ?: return
+        if (activeFocusRequest != null) return
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener { }
+            .build()
+        activeFocusRequest = req
+        runCatching { am.requestAudioFocus(req) }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = audioManager ?: return
+        val req = activeFocusRequest ?: return
+        activeFocusRequest = null
+        runCatching { am.abandonAudioFocusRequest(req) }
+    }
 
     override suspend fun isAvailable(): Boolean {
         return !apiKeyProvider().isNullOrBlank()
@@ -75,9 +111,11 @@ class FptAiTtsProvider(
             cachedFile.setLastModified(System.currentTimeMillis())
             cachedFile
         } else {
-            val synthesized = synthesizeAndDownload(apiKey, voiceId, fptSpeed, trimmed, cachedFile)
+            val synthesized = withTimeoutOrNull(4_500L) {
+                synthesizeAndDownload(apiKey, voiceId, fptSpeed, trimmed, cachedFile)
+            }
             if (synthesized == null) {
-                return TtsResult.Failure("Không thể tạo hoặc tải âm thanh từ FPT.AI")
+                return TtsResult.Failure("FPT.AI phản hồi chậm hoặc lỗi mạng, chuyển giọng offline")
             }
             trimCacheIfNeeded()
             synthesized
@@ -87,16 +125,36 @@ class FptAiTtsProvider(
     }
 
     override fun stop() {
-        val player = activePlayer ?: return
+        val player = activePlayer
         activePlayer = null
-        try {
-            if (player.isPlaying) player.stop()
-        } catch (_: Throwable) {
+        if (player != null) {
+            try {
+                if (player.isPlaying) player.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                player.release()
+            } catch (_: Throwable) {
+            }
         }
-        try {
-            player.release()
-        } catch (_: Throwable) {
-        }
+        abandonAudioFocus()
+    }
+
+    private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response)
+                } else {
+                    response.close()
+                }
+            }
+        })
     }
 
     private suspend fun synthesizeAndDownload(
@@ -116,7 +174,7 @@ class FptAiTtsProvider(
             .build()
 
         val asyncUrl = try {
-            client.newCall(request).execute().use { resp ->
+            client.newCall(request).awaitResponse().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     AsisLog.w("FPT.AI HTTP ${resp.code}: ${raw.take(200)}")
@@ -129,16 +187,20 @@ class FptAiTtsProvider(
                 }
                 parsed.async
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             AsisLog.w("FPT.AI synthesis request failed", t)
             return@withContext null
         }
 
-        for (attempt in 1..12) {
-            delay(if (attempt == 1) 250L else 280L)
+        val pollDelays = longArrayOf(200L, 250L, 300L, 350L, 400L, 450L, 500L, 600L, 700L, 800L)
+        for ((idx, waitMs) in pollDelays.withIndex()) {
+            delay(waitMs)
+            val attempt = idx + 1
             try {
                 val dlReq = Request.Builder().url(asyncUrl).get().build()
-                client.newCall(dlReq).execute().use { dlResp ->
+                client.newCall(dlReq).awaitResponse().use { dlResp ->
                     if (dlResp.isSuccessful) {
                         val bytes = dlResp.body?.bytes()
                         if (bytes != null && bytes.size > 256 && !looksLikeTextError(bytes)) {
@@ -151,132 +213,145 @@ class FptAiTtsProvider(
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 AsisLog.d("FPT.AI poll attempt $attempt error: ${t.message}")
             }
         }
 
-        AsisLog.w("FPT.AI timed out waiting for MP3 after 12 attempts")
+        AsisLog.w("FPT.AI timed out waiting for MP3")
         null
     }
 
     private suspend fun playFile(file: File): TtsResult {
-        val result = withTimeoutOrNull(45_000L) {
-            coroutineScope {
-                stop()
-                val player = MediaPlayer()
-                activePlayer = player
-                val started = AtomicBoolean(false)
-                val released = AtomicBoolean(false)
-                var completionCont: kotlinx.coroutines.CancellableContinuation<TtsResult>? = null
-
-                fun cleanup() {
-                    if (activePlayer === player) {
-                        activePlayer = null
+        acquireAudioFocus()
+        return try {
+            val result = withTimeoutOrNull(45_000L) {
+                coroutineScope {
+                    val prev = activePlayer
+                    activePlayer = null
+                    if (prev != null) {
+                        runCatching { if (prev.isPlaying) prev.stop() }
+                        runCatching { prev.release() }
                     }
-                    if (released.compareAndSet(false, true)) {
-                        try {
-                            player.release()
-                        } catch (_: Throwable) {
+                    val player = MediaPlayer()
+                    activePlayer = player
+                    val started = AtomicBoolean(false)
+                    val released = AtomicBoolean(false)
+                    var completionCont: kotlinx.coroutines.CancellableContinuation<TtsResult>? = null
+
+                    fun cleanup() {
+                        if (activePlayer === player) {
+                            activePlayer = null
+                        }
+                        if (released.compareAndSet(false, true)) {
+                            try {
+                                player.release()
+                            } catch (_: Throwable) {
+                            }
                         }
                     }
-                }
 
-                val watchdogJob = launch {
-                    delay(1200L)
-                    val startMs = System.currentTimeMillis()
-                    while (!released.get()) {
-                        val playing = try {
-                            player.isPlaying
-                        } catch (_: Throwable) {
-                            false
-                        }
-                        if (playing) {
-                            started.set(true)
-                        } else if (started.get()) {
-                            delay(350L)
-                            val stillPlaying = try {
-                                !released.get() && player.isPlaying
+                    val watchdogJob = launch {
+                        delay(1200L)
+                        val startMs = System.currentTimeMillis()
+                        while (!released.get()) {
+                            val playing = try {
+                                player.isPlaying
                             } catch (_: Throwable) {
                                 false
                             }
-                            if (!stillPlaying) {
-                                AsisLog.w("FPT.AI MediaPlayer watchdog completed playback (missing onCompletion)")
+                            if (playing) {
+                                started.set(true)
+                            } else if (started.get()) {
+                                delay(350L)
+                                val stillPlaying = try {
+                                    !released.get() && player.isPlaying
+                                } catch (_: Throwable) {
+                                    false
+                                }
+                                if (!stillPlaying) {
+                                    AsisLog.w("FPT.AI MediaPlayer watchdog completed playback (missing onCompletion)")
+                                    cleanup()
+                                    val c = completionCont
+                                    if (c != null && c.isActive) {
+                                        c.resume(TtsResult.Success)
+                                    }
+                                    break
+                                }
+                            } else if (System.currentTimeMillis() - startMs >= 6_000L) {
+                                AsisLog.w("FPT.AI MediaPlayer watchdog timed out waiting for prepare")
                                 cleanup()
                                 val c = completionCont
                                 if (c != null && c.isActive) {
-                                    c.resume(TtsResult.Success)
+                                    c.resume(TtsResult.Failure("Hết thời gian chuẩn bị phát âm thanh"))
                                 }
                                 break
                             }
-                        } else if (System.currentTimeMillis() - startMs >= 6_000L) {
-                            AsisLog.w("FPT.AI MediaPlayer watchdog timed out waiting for prepare")
-                            cleanup()
-                            val c = completionCont
-                            if (c != null && c.isActive) {
-                                c.resume(TtsResult.Failure("Hết thời gian chuẩn bị phát âm thanh"))
-                            }
-                            break
+                            delay(250L)
                         }
-                        delay(250L)
                     }
-                }
 
-                try {
-                    suspendCancellableCoroutine { cont ->
-                        completionCont = cont
-                        try {
-                            player.setAudioAttributes(
-                                AudioAttributes.Builder()
-                                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                    .build()
-                            )
-                            player.setDataSource(file.absolutePath)
-                            player.setOnCompletionListener {
-                                cleanup()
-                                if (cont.isActive) cont.resume(TtsResult.Success)
-                            }
-                            player.setOnErrorListener { _, what, extra ->
-                                AsisLog.w("MediaPlayer error what=$what extra=$extra")
-                                cleanup()
-                                if (cont.isActive) cont.resume(TtsResult.Failure("Lỗi phát file âm thanh ($what/$extra)"))
-                                true
-                            }
-                            player.setOnPreparedListener { mp ->
-                                if (cont.isActive) {
-                                    started.set(true)
-                                    mp.start()
-                                } else {
+                    try {
+                        suspendCancellableCoroutine { cont ->
+                            completionCont = cont
+                            try {
+                                player.setAudioAttributes(
+                                    AudioAttributes.Builder()
+                                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                        .build()
+                                )
+                                player.setDataSource(file.absolutePath)
+                                player.setOnCompletionListener {
+                                    cleanup()
+                                    if (cont.isActive) cont.resume(TtsResult.Success)
+                                }
+                                player.setOnErrorListener { _, what, extra ->
+                                    AsisLog.w("MediaPlayer error what=$what extra=$extra")
+                                    cleanup()
+                                    if (cont.isActive) cont.resume(TtsResult.Failure("Lỗi phát file âm thanh ($what/$extra)"))
+                                    true
+                                }
+                                player.setOnPreparedListener { mp ->
+                                    if (cont.isActive) {
+                                        started.set(true)
+                                        mp.start()
+                                    } else {
+                                        cleanup()
+                                    }
+                                }
+                                cont.invokeOnCancellation {
+                                    completionCont = null
                                     cleanup()
                                 }
-                            }
-                            cont.invokeOnCancellation {
-                                completionCont = null
+                                player.prepareAsync()
+                            } catch (t: Throwable) {
+                                AsisLog.e("FPT.AI MediaPlayer setup failed", t)
                                 cleanup()
-                            }
-                            player.prepareAsync()
-                        } catch (t: Throwable) {
-                            AsisLog.e("FPT.AI MediaPlayer setup failed", t)
-                            cleanup()
-                            if (cont.isActive) {
-                                cont.resume(TtsResult.Failure("Không phát được âm thanh: ${t.message}", t))
+                                if (cont.isActive) {
+                                    cont.resume(TtsResult.Failure("Không phát được âm thanh: ${t.message}", t))
+                                }
                             }
                         }
+                    } finally {
+                        watchdogJob.cancel()
+                        completionCont = null
+                        cleanup()
                     }
-                } finally {
-                    watchdogJob.cancel()
-                    completionCont = null
-                    cleanup()
                 }
             }
+            if (result == null) {
+                AsisLog.w("FPT.AI MediaPlayer timed out after 45s")
+                stop()
+                TtsResult.Success
+            } else {
+                result
+            }
+        } finally {
+            abandonAudioFocus()
         }
-        if (result == null) {
-            AsisLog.w("FPT.AI MediaPlayer timed out after 45s")
-            stop()
-            return TtsResult.Success
-        }
-        return result
     }
 
     private fun looksLikeTextError(bytes: ByteArray): Boolean {

@@ -24,8 +24,8 @@ class SettingsRepository(context: Context) {
     private val store = context.applicationContext.settingsDataStore
 
     val geminiModel: Flow<String> = store.data.map {
-        val saved = it[KEY_GEMINI_MODEL]
-        if (saved.isNullOrBlank() || saved == LEGACY_GEMINI_MODEL) DEFAULT_GEMINI_MODEL else saved
+        val saved = it[KEY_GEMINI_MODEL]?.trim()
+        if (saved.isNullOrEmpty() || saved in LEGACY_GEMINI_MODELS) DEFAULT_GEMINI_MODEL else saved
     }
     val ttsProvider: Flow<String> = store.data.map { it[KEY_TTS_PROVIDER] ?: DEFAULT_TTS_PROVIDER }
     val ttsVoice: Flow<String?> = store.data.map { it[KEY_TTS_VOICE] ?: DEFAULT_TTS_VOICE }
@@ -245,6 +245,15 @@ class SettingsRepository(context: Context) {
         }
     }
 
+    suspend fun migrateDefaultTtsOfflineOnce() {
+        store.edit { prefs ->
+            if (prefs[KEY_TTS_DEFAULT_MIGRATED_V2] != true) {
+                prefs[KEY_TTS_PROVIDER] = DEFAULT_TTS_PROVIDER
+                prefs[KEY_TTS_DEFAULT_MIGRATED_V2] = true
+            }
+        }
+    }
+
     suspend fun currentProfile(): MemberProfile {
         val prefs = store.data.first()
         val mode = runCatching { AppMode.valueOf(prefs[KEY_TEST_MODE] ?: AppMode.ADULT.name) }
@@ -262,7 +271,13 @@ class SettingsRepository(context: Context) {
 
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
-        private const val LEGACY_GEMINI_MODEL = "gemini-2.5-flash"
+        private val LEGACY_GEMINI_MODELS = setOf(
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-3.8-flash-lite"
+        )
         const val DEFAULT_TTS_PROVIDER = "android"
         const val DEFAULT_TTS_VOICE = "lannhi"
 
@@ -278,6 +293,7 @@ class SettingsRepository(context: Context) {
 
         private val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model")
         private val KEY_TTS_PROVIDER = stringPreferencesKey("tts_provider")
+        private val KEY_TTS_DEFAULT_MIGRATED_V2 = booleanPreferencesKey("tts_default_migrated_v2")
         private val KEY_TTS_VOICE = stringPreferencesKey("tts_voice")
         private val KEY_SPEECH_RATE = floatPreferencesKey("speech_rate")
         private val KEY_TEST_MODE = stringPreferencesKey("test_mode")

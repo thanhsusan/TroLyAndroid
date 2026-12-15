@@ -10,6 +10,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
@@ -56,6 +60,8 @@ class AssistantService : LifecycleService() {
     private var telegramPollJob: Job? = null
     private var remoteSyncJob: Job? = null
     private val reminderJobs = mutableListOf<Job>()
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var micReady: Boolean = false
@@ -159,6 +165,34 @@ class AssistantService : LifecycleService() {
         )
         screenTimeMonitor.start()
 
+        lifecycleScope.launch(Dispatchers.IO) {
+            container.settings.migrateDefaultTtsOfflineOnce()
+        }
+
+        val cm = getSystemService(ConnectivityManager::class.java)
+        if (cm != null) {
+            connectivityManager = cm
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    AsisLog.d("Network available; evicting stale HTTP connections")
+                    appContainer.onNetworkChanged()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    appContainer.onNetworkChanged()
+                }
+            }
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            runCatching {
+                cm.registerNetworkCallback(req, cb)
+                networkCallback = cb
+            }.onFailure {
+                AsisLog.w("Failed to register NetworkCallback", it)
+            }
+        }
+
         faceScanScheduler = FaceScanScheduler(
             context = this,
             owner = this,
@@ -171,6 +205,7 @@ class AssistantService : LifecycleService() {
             matcher = container.faceMatcher,
             camera = singleFrameCamera,
             tracker = container.presenceTracker,
+            isAssistantBusy = { coordinator.isBusy },
             onMemberChanged = { _ ->
                 lifecycleScope.launch {
                     val profile = container.profileResolver.currentProfile()
@@ -245,11 +280,13 @@ class AssistantService : LifecycleService() {
 
     private fun startRemoteConfigSync() {
         remoteSyncJob?.cancel()
-        remoteSyncJob = lifecycleScope.launch {
+        remoteSyncJob = lifecycleScope.launch(Dispatchers.IO) {
             delay(3_000L)
             while (isActive) {
                 try {
-                    appContainer.remoteConfigManager.syncNow()
+                    if (appContainer.isNetworkAvailable()) {
+                        appContainer.remoteConfigManager.syncNow()
+                    }
                 } catch (t: Throwable) {
                     AsisLog.w("Periodic remote config sync failed", t)
                 }
@@ -260,21 +297,44 @@ class AssistantService : LifecycleService() {
 
     private fun startTelegramCommandPolling() {
         telegramPollJob?.cancel()
-        telegramPollJob = lifecycleScope.launch {
-            delay(1_500L)
-            trySendTelegramWelcomeOnce()
+        telegramPollJob = lifecycleScope.launch(Dispatchers.IO) {
+            delay(2_000L)
+            var welcomed = false
+            var backoffMs = 15_000L
             while (isActive) {
+                val token = appContainer.secretStore.get(SecretStore.TELEGRAM_BOT_TOKEN)?.trim().orEmpty()
+                if (token.isEmpty()) {
+                    delay(30_000L)
+                    continue
+                }
+                if (!appContainer.isNetworkAvailable()) {
+                    delay(15_000L)
+                    continue
+                }
+                if (!welcomed) {
+                    runCatching { trySendTelegramWelcomeOnce() }
+                    welcomed = true
+                }
+                var hadError = false
                 try {
                     val res = appContainer.remoteReportSender.pollTelegramCommands { cmd, arg ->
                         handleTelegramCommand(cmd, arg)
                     }
                     if (res.error != null) {
                         AsisLog.d("Telegram poll note: ${res.error}")
+                        hadError = true
                     }
                 } catch (t: Throwable) {
                     AsisLog.w("Telegram command loop error", t)
+                    hadError = true
                 }
-                delay(4_000L)
+                if (hadError) {
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2L).coerceAtMost(120_000L)
+                } else {
+                    backoffMs = 15_000L
+                    delay(10_000L)
+                }
             }
         }
     }
@@ -503,7 +563,12 @@ class AssistantService : LifecycleService() {
 
     override fun onDestroy() {
         _isRunning.value = false
+        remoteSyncJob?.cancel()
         telegramPollJob?.cancel()
+        networkCallback?.let { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
         if (::faceScanScheduler.isInitialized) faceScanScheduler.stop()
         if (::screenTimeMonitor.isInitialized) screenTimeMonitor.stop()
         if (::lockOverlay.isInitialized) lockOverlay.dismiss()

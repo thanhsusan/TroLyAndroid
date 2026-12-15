@@ -5,6 +5,7 @@ import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.os.PowerManager
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -37,6 +38,7 @@ class ChildScreenTimeMonitor(
     private var monitorJob: Job? = null
     private var continuousScreenSeconds = 0
     private var periodicReportElapsedSec = 0
+    @Volatile
     private var lastForegroundPackage: String? = null
     private var lastEventQueryTime = 0L
 
@@ -45,7 +47,7 @@ class ChildScreenTimeMonitor(
     fun start() {
         if (monitorJob?.isActive == true) return
         lastEventQueryTime = System.currentTimeMillis() - 60_000L
-        monitorJob = scope.launch {
+        monitorJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 delay(POLL_INTERVAL_MS)
                 try {
@@ -70,7 +72,7 @@ class ChildScreenTimeMonitor(
     }
 
     fun triggerTestLock() {
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             val breakMin = settings.breakDurationMinutes.first()
             lockOverlay.show(breakMin * 60, manual = true)
         }

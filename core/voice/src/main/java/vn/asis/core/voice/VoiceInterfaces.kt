@@ -13,7 +13,7 @@ sealed interface SttEvent {
 
 interface SttProvider {
     val id: String
-    fun listen(locale: Locale = Locale("vi", "VN")): Flow<SttEvent>
+    fun listen(locale: Locale = Locale("vi", "VN"), preferOffline: Boolean = false): Flow<SttEvent>
     fun stop()
 }
 

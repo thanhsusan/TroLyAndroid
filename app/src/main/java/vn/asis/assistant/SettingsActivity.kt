@@ -433,14 +433,14 @@ private fun SettingsScreen(onBack: () -> Unit) {
                             selected = selectedTtsProvider == SettingsRepository.DEFAULT_TTS_PROVIDER,
                             onClick = { selectedTtsProvider = SettingsRepository.DEFAULT_TTS_PROVIDER }
                         )
-                        Text("Giọng mặc định Android (Offline)")
+                        Text("Giọng mặc định Android (Offline — phản hồi tức thì)")
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(
                             selected = selectedTtsProvider == FptAiTtsProvider.PROVIDER_ID,
                             onClick = { selectedTtsProvider = FptAiTtsProvider.PROVIDER_ID }
                         )
-                        Text("FPT.AI (Giọng miền Nam tự nhiên)")
+                        Text("FPT.AI (Miền Nam — tự chuyển Android nếu mạng chậm)")
                     }
 
                     OutlinedTextField(

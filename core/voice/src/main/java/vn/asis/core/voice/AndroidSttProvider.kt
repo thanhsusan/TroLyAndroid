@@ -62,13 +62,24 @@ class AndroidSttProvider(
     @Volatile
     private var activeRecognizer: SpeechRecognizer? = null
 
+    @Volatile
+    private var activeStopFallback: (() -> Unit)? = null
+
     fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
     fun currentRecognizerName(): String = candidates[candidateIndex].label
 
-    override fun listen(locale: Locale): Flow<SttEvent> = callbackFlow {
+    override fun listen(locale: Locale, preferOffline: Boolean): Flow<SttEvent> = callbackFlow {
+        activeRecognizer?.let { leftover ->
+            AsisLog.w("STT cleaning up leftover activeRecognizer before new listen")
+            runCatching { leftover.cancel() }
+            runCatching { leftover.destroy() }
+            activeRecognizer = null
+        }
+        activeStopFallback = null
+
         val candidate = candidates[candidateIndex]
-        AsisLog.i("STT start listening with [${candidate.label}] (${locale.toLanguageTag()})")
+        AsisLog.i("STT start listening with [${candidate.label}] (${locale.toLanguageTag()}, offline=$preferOffline)")
 
         val recognizer = try {
             if (candidate.component == null) {
@@ -90,20 +101,40 @@ class AndroidSttProvider(
         var finished = false
         var silenceRunnable: Runnable? = null
         var endFallbackRunnable: Runnable? = null
+        var stopFallbackRunnable: Runnable? = null
 
         fun cancelPendingRunnables() {
             silenceRunnable?.let { mainHandler.removeCallbacks(it) }
             silenceRunnable = null
             endFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
             endFallbackRunnable = null
+            stopFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            stopFallbackRunnable = null
         }
 
         fun emitFinalOnce(text: String) {
             if (finished) return
             finished = true
             cancelPendingRunnables()
+            if (activeRecognizer === recognizer) {
+                activeStopFallback = null
+            }
             trySend(SttEvent.Final(text.trim()))
             close()
+        }
+
+        activeStopFallback = {
+            if (!finished) {
+                cancelPendingRunnables()
+                val fallback = Runnable {
+                    if (!finished) {
+                        AsisLog.i("STT stop fallback emitting '$lastPartial'")
+                        emitFinalOnce(lastPartial)
+                    }
+                }
+                stopFallbackRunnable = fallback
+                mainHandler.postDelayed(fallback, 700L)
+            }
         }
 
         recognizer.setRecognitionListener(object : RecognitionListener {
@@ -123,14 +154,15 @@ class AndroidSttProvider(
             override fun onEndOfSpeech() {
                 if (finished) return
                 endFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+                val delayMs = if (lastPartial.isNotBlank()) 900L else 3000L
                 val fallback = Runnable {
-                    if (!finished && lastPartial.isNotBlank()) {
-                        AsisLog.i("STT endOfSpeech fallback emitting partial")
+                    if (!finished) {
+                        AsisLog.i("STT endOfSpeech fallback emitting '$lastPartial'")
                         emitFinalOnce(lastPartial)
                     }
                 }
                 endFallbackRunnable = fallback
-                mainHandler.postDelayed(fallback, 1000L)
+                mainHandler.postDelayed(fallback, delayMs)
             }
 
             override fun onError(error: Int) {
@@ -147,6 +179,9 @@ class AndroidSttProvider(
                 }
                 finished = true
                 cancelPendingRunnables()
+                if (activeRecognizer === recognizer) {
+                    activeStopFallback = null
+                }
                 val baseMsg = errorMessage(error)
                 val shouldSwitch = !receivedReady && error in setOf(
                     SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
@@ -180,24 +215,27 @@ class AndroidSttProvider(
                     ?.trim()
                     .orEmpty()
                 if (text.isNotEmpty()) {
+                    val changed = text != lastPartial
                     lastPartial = text
-                    trySend(SttEvent.Partial(text))
+                    if (changed) {
+                        trySend(SttEvent.Partial(text))
 
-                    cancelPendingRunnables()
-                    val silenceCommit = Runnable {
-                        if (finished) return@Runnable
-                        runCatching { recognizer.stopListening() }
-                        val commitFallback = Runnable {
-                            if (!finished && lastPartial.isNotBlank()) {
-                                AsisLog.i("STT silence auto-commit emitting partial")
-                                emitFinalOnce(lastPartial)
+                        cancelPendingRunnables()
+                        val silenceCommit = Runnable {
+                            if (finished) return@Runnable
+                            runCatching { recognizer.stopListening() }
+                            val commitFallback = Runnable {
+                                if (!finished && lastPartial.isNotBlank()) {
+                                    AsisLog.i("STT silence auto-commit emitting partial")
+                                    emitFinalOnce(lastPartial)
+                                }
                             }
+                            endFallbackRunnable = commitFallback
+                            mainHandler.postDelayed(commitFallback, 700L)
                         }
-                        endFallbackRunnable = commitFallback
-                        mainHandler.postDelayed(commitFallback, 700L)
+                        silenceRunnable = silenceCommit
+                        mainHandler.postDelayed(silenceCommit, 2000L)
                     }
-                    silenceRunnable = silenceCommit
-                    mainHandler.postDelayed(silenceCommit, 1600L)
                 }
             }
 
@@ -205,10 +243,13 @@ class AndroidSttProvider(
         })
 
         try {
-            recognizer.startListening(createIntent(locale))
+            recognizer.startListening(createIntent(locale, preferOffline))
         } catch (t: Throwable) {
             finished = true
             cancelPendingRunnables()
+            if (activeRecognizer === recognizer) {
+                activeStopFallback = null
+            }
             AsisLog.e("startListening failed on [${candidate.label}]", t)
             rotateCandidate()
             trySend(SttEvent.Error(SpeechRecognizer.ERROR_CLIENT, "Không thể bật nhận dạng giọng nói, thử lại"))
@@ -219,6 +260,7 @@ class AndroidSttProvider(
             cancelPendingRunnables()
             if (activeRecognizer === recognizer) {
                 activeRecognizer = null
+                activeStopFallback = null
             }
             try {
                 recognizer.cancel()
@@ -235,9 +277,11 @@ class AndroidSttProvider(
         val action = Runnable {
             try {
                 activeRecognizer?.stopListening()
+                activeStopFallback?.invoke()
                 Unit
             } catch (t: Throwable) {
                 AsisLog.w("STT stopListening error", t)
+                activeStopFallback?.invoke()
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -335,7 +379,7 @@ class AndroidSttProvider(
         AsisLog.i("STT switched candidate to [${candidates[candidateIndex].label}]")
     }
 
-    private fun createIntent(locale: Locale): Intent {
+    private fun createIntent(locale: Locale, preferOffline: Boolean = false): Intent {
         val tag = locale.toLanguageTag()
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -344,9 +388,12 @@ class AndroidSttProvider(
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
+            if (preferOffline) {
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 600L)
         }
     }
 

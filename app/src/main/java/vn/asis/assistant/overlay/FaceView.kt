@@ -116,7 +116,7 @@ class FaceView(context: Context) : View(context) {
     fun setRmsLevel(db: Float) {
         val clamped = ((db + 2f) / 12f).coerceIn(0f, 1f)
         rmsNormalized = rmsNormalized * 0.7f + clamped * 0.3f
-        if (expression == Expression.LISTENING) {
+        if (expression == Expression.LISTENING && modeAnimator?.isRunning != true) {
             invalidate()
         }
     }

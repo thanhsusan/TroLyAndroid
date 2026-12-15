@@ -12,13 +12,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import vn.asis.assistant.appContainer
 import vn.asis.core.common.AppMode
 import vn.asis.core.common.AsisLog
 
 class AsisAppBlockerService : AccessibilityService() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var lastRemindAtMs: Long = 0L
@@ -26,10 +27,23 @@ class AsisAppBlockerService : AccessibilityService() {
     @Volatile
     private var lastBlockedLockAtMs: Long = 0L
 
+    @Volatile
+    private var lastHandledPkg: String = ""
+
+    @Volatile
+    private var lastHandledAtMs: Long = 0L
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString()?.trim().orEmpty()
         if (pkg.isEmpty()) return
+
+        val eventNow = System.currentTimeMillis()
+        if (pkg == lastHandledPkg && eventNow - lastHandledAtMs < EVENT_DEBOUNCE_MS) {
+            return
+        }
+        lastHandledPkg = pkg
+        lastHandledAtMs = eventNow
 
         serviceScope.launch {
             try {
@@ -52,7 +66,9 @@ class AsisAppBlockerService : AccessibilityService() {
                 if (pkg in PROTECTED_SETTINGS_PACKAGES) {
                     val blockSettings = container.settings.blockSystemSettingsInChildMode.first()
                     if (blockSettings && now > allowSystemSettingsUntilMs) {
-                        performGlobalAction(GLOBAL_ACTION_HOME)
+                        withContext(Dispatchers.Main) {
+                            performGlobalAction(GLOBAL_ACTION_HOME)
+                        }
                         AsisLog.i("AsisAppBlockerService blocked protected system package=$pkg in CHILD mode")
                         if (now - lastRemindAtMs >= REMIND_COOLDOWN_MS) {
                             lastRemindAtMs = now
@@ -70,7 +86,9 @@ class AsisAppBlockerService : AccessibilityService() {
                 val rule = container.appRuleDao.getRule(pkg)
 
                 if (isRemotelyBlocked || (rule != null && rule.controlled && rule.dailyLimitMin == RULE_FORBIDDEN)) {
-                    performGlobalAction(GLOBAL_ACTION_HOME)
+                    withContext(Dispatchers.Main) {
+                        performGlobalAction(GLOBAL_ACTION_HOME)
+                    }
                     val blockedLabel = rule?.appLabel ?: pkg
                     AsisLog.i("AsisAppBlockerService blocked forbidden app pkg=$pkg (remote=$isRemotelyBlocked)")
                     if (now - lastRemindAtMs >= REMIND_COOLDOWN_MS) {
@@ -85,7 +103,9 @@ class AsisAppBlockerService : AccessibilityService() {
                 val usedSec = container.settings.getUsedSecondsToday()
                 val limitSec = container.effectiveDailyLimitMinutes() * 60
                 if (usedSec >= limitSec) {
-                    performGlobalAction(GLOBAL_ACTION_HOME)
+                    withContext(Dispatchers.Main) {
+                        performGlobalAction(GLOBAL_ACTION_HOME)
+                    }
                     AsisLog.i("AsisAppBlockerService blocked time-limit app pkg=$pkg")
                     if (now - lastBlockedLockAtMs >= REMIND_COOLDOWN_MS) {
                         lastBlockedLockAtMs = now
@@ -128,6 +148,7 @@ class AsisAppBlockerService : AccessibilityService() {
     companion object {
         const val RULE_FORBIDDEN = -1
         private const val REMIND_COOLDOWN_MS = 6_000L
+        private const val EVENT_DEBOUNCE_MS = 400L
 
         @Volatile
         private var allowSystemSettingsUntilMs: Long = 0L

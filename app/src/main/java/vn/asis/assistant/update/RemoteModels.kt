@@ -6,7 +6,7 @@ data class RemoteConfig(
     val announcement: String = "",
     val recommendedGeminiModel: String = "gemini-3.1-flash-lite",
     val forceRecommendedModel: Boolean = false,
-    val fallbackGeminiModels: List<String> = listOf("gemini-2.5-flash-lite", "gemini-2.0-flash"),
+    val fallbackGeminiModels: List<String> = listOf("gemini-3.5-flash-lite", "gemini-4-hydrogen"),
     val extraChildPromptRules: String = "",
     val extraAdultPromptRules: String = "",
     val remoteBlockedPackages: Set<String> = emptySet(),

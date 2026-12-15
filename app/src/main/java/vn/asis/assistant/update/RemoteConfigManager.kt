@@ -69,7 +69,7 @@ class RemoteConfigManager(
                         if (s.isNotEmpty()) add(s)
                     }
                 }
-            }.ifEmpty { listOf("gemini-2.5-flash-lite", "gemini-2.0-flash") }
+            }.ifEmpty { listOf("gemini-3.5-flash-lite", "gemini-4-hydrogen") }
 
             val blocked = buildSet {
                 obj.optJSONArray("remoteBlockedPackages")?.let { arr ->

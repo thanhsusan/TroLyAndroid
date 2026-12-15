@@ -1,12 +1,12 @@
 {
-  "configVersion": 1,
-  "updatedAt": "2026-11-27",
+  "configVersion": 2,
+  "updatedAt": "2026-12-15",
   "announcement": "",
   "recommendedGeminiModel": "gemini-3.1-flash-lite",
   "forceRecommendedModel": false,
   "fallbackGeminiModels": [
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash"
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen"
   ],
   "extraChildPromptRules": "",
   "extraAdultPromptRules": "",

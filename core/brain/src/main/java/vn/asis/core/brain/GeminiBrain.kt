@@ -2,6 +2,7 @@ package vn.asis.core.brain
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
@@ -11,14 +12,21 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import vn.asis.core.common.AppMode
 import vn.asis.core.common.AsisLog
 import vn.asis.core.common.ChatTurn
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 @OptIn(ExperimentalSerializationApi::class)
 class GeminiBrain(
@@ -35,8 +43,18 @@ class GeminiBrain(
         encodeDefaults = true
     }
 
+    private val streamClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .callTimeout(35, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
+            .build()
+    }
+
     @Volatile
     private var cachedModels: List<String> = emptyList()
+
+    private val modelsWithoutThinking = ConcurrentHashMap.newKeySet<String>()
+    private val modelsWithoutTools = ConcurrentHashMap.newKeySet<String>()
 
     suspend fun listAvailableModels(): List<String> = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider()?.trim().orEmpty()
@@ -49,7 +67,7 @@ class GeminiBrain(
             .build()
 
         try {
-            client.newCall(request).execute().use { response ->
+            awaitResponse(request).use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     AsisLog.w("Gemini listModels HTTP ${response.code}: ${rawBody.take(200)}")
@@ -59,7 +77,7 @@ class GeminiBrain(
                 val models = parsed.models.orEmpty()
                     .filter { it.supportedGenerationMethods?.contains("generateContent") == true }
                     .map { it.name.removePrefix("models/") }
-                    .filter { it.startsWith("gemini-") && it != DEPRECATED_MODEL }
+                    .filter { it.startsWith("gemini-") && !isDeprecatedOrInvalidModel(it) }
                     .sortedWith(
                         compareBy<String>(
                             { !it.contains("flash", ignoreCase = true) },
@@ -96,6 +114,95 @@ class GeminiBrain(
         val childSafety = if (context.profile.mode != AppMode.ADULT) CHILD_SAFETY_SETTINGS else null
         val toolPayloads = buildToolPayloads(tools)
         return executeWithRetryAndFallback(systemText, contents, childSafety, toolPayloads, toolExecutor)
+    }
+
+    suspend fun replyStreamWithTools(
+        context: ConversationContext,
+        userText: String,
+        tools: List<AssistantToolDeclaration>,
+        toolExecutor: ToolExecutor,
+        onToolStatus: (suspend (toolName: String) -> Unit)? = null,
+        onTextDelta: suspend (String) -> Unit
+    ): LlmReply {
+        val apiKey = apiKeyProvider()?.trim().orEmpty()
+        if (apiKey.isEmpty()) {
+            return LlmReply.Error(LlmErrorKind.NO_KEY, "Chưa cấu hình Gemini API Key")
+        }
+
+        val systemText = promptBuilder.systemInstruction(context)
+        val contents = toContentPayloads(promptBuilder.contents(context.history, userText))
+        val childSafety = if (context.profile.mode != AppMode.ADULT) CHILD_SAFETY_SETTINGS else null
+        val toolPayloads = if (tools.isNotEmpty()) buildToolPayloads(tools) else null
+
+        val primaryModel = modelProvider().trim().ifEmpty { DEFAULT_MODEL }
+        val deadlineMs = System.currentTimeMillis() + TOTAL_DEADLINE_MS
+
+        var primaryOutcome = streamModel(
+            apiKey = apiKey,
+            model = primaryModel,
+            systemText = systemText,
+            initialContents = contents,
+            safetySettings = childSafety,
+            tools = toolPayloads,
+            toolExecutor = toolExecutor,
+            onToolStatus = onToolStatus,
+            onTextDelta = onTextDelta
+        )
+
+        if (!primaryOutcome.emittedAnyText && primaryOutcome.shouldRetrySameModel() &&
+            (deadlineMs - System.currentTimeMillis()) > MIN_RETRY_REMAINING_MS
+        ) {
+            AsisLog.i("Retrying Gemini stream '$primaryModel' after transient failure")
+            delay(300L)
+            primaryOutcome = streamModel(
+                apiKey = apiKey,
+                model = primaryModel,
+                systemText = systemText,
+                initialContents = contents,
+                safetySettings = childSafety,
+                tools = toolPayloads,
+                toolExecutor = toolExecutor,
+                onToolStatus = onToolStatus,
+                onTextDelta = onTextDelta
+            )
+        }
+
+        if (primaryOutcome.reply is LlmReply.Text || primaryOutcome.emittedAnyText) {
+            return primaryOutcome.reply
+        }
+
+        if (primaryOutcome.shouldTryFallback()) {
+            val remoteFallbacks = fallbackModelsProvider()
+            val candidates = resolveFallbackCandidates(primaryModel, remoteFallbacks, cachedModels)
+            var lastOutcome = primaryOutcome
+            for (candidate in candidates) {
+                if ((deadlineMs - System.currentTimeMillis()) <= MIN_FALLBACK_REMAINING_MS) break
+                AsisLog.i("Primary stream '$primaryModel' failed (${primaryOutcome.httpCode ?: "net"}), trying fallback '$candidate'")
+                val outcome = streamModel(
+                    apiKey = apiKey,
+                    model = candidate,
+                    systemText = systemText,
+                    initialContents = contents,
+                    safetySettings = childSafety,
+                    tools = toolPayloads,
+                    toolExecutor = toolExecutor,
+                    onToolStatus = onToolStatus,
+                    onTextDelta = onTextDelta
+                )
+                if (outcome.reply is LlmReply.Text || outcome.emittedAnyText) {
+                    AsisLog.i("Gemini stream fallback succeeded with model=$candidate")
+                    return outcome.reply
+                }
+                lastOutcome = outcome
+                val err = outcome.reply as? LlmReply.Error
+                if (err?.kind == LlmErrorKind.AUTH || err?.kind == LlmErrorKind.BLOCKED) {
+                    return err
+                }
+            }
+            return lastOutcome.reply
+        }
+
+        return primaryOutcome.reply
     }
 
     suspend fun replyWithImage(
@@ -170,11 +277,14 @@ class GeminiBrain(
         }
 
         val primaryModel = modelProvider().trim().ifEmpty { DEFAULT_MODEL }
+        val deadlineMs = System.currentTimeMillis() + TOTAL_DEADLINE_MS
 
         var primaryOutcome = callModel(apiKey, primaryModel, systemText, contents, safetySettings, tools, toolExecutor)
-        if (primaryOutcome.shouldRetrySameModel()) {
+        if (primaryOutcome.shouldRetrySameModel() &&
+            (deadlineMs - System.currentTimeMillis()) > MIN_RETRY_REMAINING_MS
+        ) {
             AsisLog.i("Retrying Gemini model '$primaryModel' after transient failure")
-            delay(800L)
+            delay(300L)
             primaryOutcome = callModel(apiKey, primaryModel, systemText, contents, safetySettings, tools, toolExecutor)
         }
 
@@ -184,15 +294,12 @@ class GeminiBrain(
 
         if (primaryOutcome.shouldTryFallback()) {
             val remoteFallbacks = fallbackModelsProvider()
-            val dynamicModels = cachedModels.ifEmpty { listAvailableModels() }
-            val candidates = (remoteFallbacks + dynamicModels + STATIC_FALLBACK_MODELS)
-                .distinct()
-                .filter { it != primaryModel && it != DEPRECATED_MODEL }
-                .take(3)
+            val candidates = resolveFallbackCandidates(primaryModel, remoteFallbacks, cachedModels)
 
             var lastOutcome = primaryOutcome
             for (candidate in candidates) {
-                AsisLog.i("Primary model '$primaryModel' unavailable (${primaryOutcome.httpCode}), trying fallback '$candidate'")
+                if ((deadlineMs - System.currentTimeMillis()) <= MIN_FALLBACK_REMAINING_MS) break
+                AsisLog.i("Primary model '$primaryModel' unavailable (${primaryOutcome.httpCode ?: "net"}), trying fallback '$candidate'")
                 val outcome = callModel(apiKey, candidate, systemText, contents, safetySettings, tools, toolExecutor)
                 if (outcome.reply is LlmReply.Text) {
                     AsisLog.i("Gemini fallback succeeded with model=$candidate")
@@ -210,6 +317,256 @@ class GeminiBrain(
         return primaryOutcome.reply
     }
 
+    private suspend fun streamModel(
+        apiKey: String,
+        model: String,
+        systemText: String,
+        initialContents: List<ContentPayload>,
+        safetySettings: List<SafetySetting>?,
+        tools: List<ToolPayload>?,
+        toolExecutor: ToolExecutor?,
+        onToolStatus: (suspend (String) -> Unit)?,
+        onTextDelta: suspend (String) -> Unit
+    ): CallOutcome {
+        var workingContents = initialContents
+        var useThinking = model !in modelsWithoutThinking && thinkingLevelForModel(model) != null
+        var useTools = tools != null && toolExecutor != null && model !in modelsWithoutTools
+        val emittedText = StringBuilder()
+
+        for (round in 0 until 3) {
+            val activeTools = if (useTools) tools else null
+            val outcome = executeStreamRound(
+                apiKey = apiKey,
+                model = model,
+                systemText = systemText,
+                contents = workingContents,
+                safetySettings = safetySettings,
+                thinkingLevel = if (useThinking) thinkingLevelForModel(model) else null,
+                tools = activeTools,
+                emittedText = emittedText,
+                onTextDelta = onTextDelta
+            )
+            when (outcome) {
+                is AttemptResult.RetryWithoutThinking -> {
+                    AsisLog.w("Stream model '$model' rejected thinkingConfig; caching and retrying without it")
+                    modelsWithoutThinking.add(model)
+                    useThinking = false
+                    val retry = executeStreamRound(
+                        apiKey = apiKey,
+                        model = model,
+                        systemText = systemText,
+                        contents = workingContents,
+                        safetySettings = safetySettings,
+                        thinkingLevel = null,
+                        tools = activeTools,
+                        emittedText = emittedText,
+                        onTextDelta = onTextDelta
+                    )
+                    if (retry is AttemptResult.ToolCalls && toolExecutor != null) {
+                        onToolStatus?.invoke(retry.calls.first().name)
+                        workingContents = appendToolRound(workingContents, retry.modelParts, retry.calls, toolExecutor)
+                        continue
+                    }
+                    return retry.toOutcome(emittedAnyText = emittedText.isNotEmpty())
+                }
+                is AttemptResult.RetryWithoutTools -> {
+                    AsisLog.w("Stream model '$model' rejected tools schema; caching and retrying plain text")
+                    modelsWithoutTools.add(model)
+                    useTools = false
+                    val retry = executeStreamRound(
+                        apiKey = apiKey,
+                        model = model,
+                        systemText = systemText,
+                        contents = initialContents,
+                        safetySettings = safetySettings,
+                        thinkingLevel = if (useThinking) thinkingLevelForModel(model) else null,
+                        tools = null,
+                        emittedText = emittedText,
+                        onTextDelta = onTextDelta
+                    )
+                    return retry.toOutcome(emittedAnyText = emittedText.isNotEmpty())
+                }
+                is AttemptResult.ToolCalls -> {
+                    if (toolExecutor == null || round >= 2) {
+                        return CallOutcome(
+                            LlmReply.Error(LlmErrorKind.UNKNOWN, "Vượt quá số lượt gọi công cụ cho phép"),
+                            emittedAnyText = emittedText.isNotEmpty()
+                        )
+                    }
+                    onToolStatus?.invoke(outcome.calls.first().name)
+                    workingContents = appendToolRound(workingContents, outcome.modelParts, outcome.calls, toolExecutor)
+                }
+                is AttemptResult.Done -> return outcome.outcome
+            }
+        }
+
+        return if (emittedText.isNotBlank()) {
+            CallOutcome(LlmReply.Text(emittedText.toString().trim()), 200, emittedAnyText = true)
+        } else {
+            CallOutcome(LlmReply.Error(LlmErrorKind.UNKNOWN, "Không nhận được câu trả lời cuối từ Gemini"))
+        }
+    }
+
+    private suspend fun executeStreamRound(
+        apiKey: String,
+        model: String,
+        systemText: String,
+        contents: List<ContentPayload>,
+        safetySettings: List<SafetySetting>?,
+        thinkingLevel: String?,
+        tools: List<ToolPayload>?,
+        emittedText: StringBuilder,
+        onTextDelta: suspend (String) -> Unit
+    ): AttemptResult = withContext(Dispatchers.IO) {
+        val payload = GenerateContentRequest(
+            systemInstruction = ContentPayload(
+                role = null,
+                parts = listOf(PartPayload(text = systemText))
+            ),
+            contents = contents,
+            generationConfig = GenerationConfig(
+                temperature = 0.8,
+                maxOutputTokens = MAX_OUTPUT_TOKENS,
+                thinkingConfig = thinkingLevel?.let { ThinkingConfig(thinkingLevel = it) }
+            ),
+            safetySettings = safetySettings,
+            tools = tools
+        )
+
+        val requestBody = json.encodeToString(payload)
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+
+        val request = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse")
+            .addHeader("x-goog-api-key", apiKey)
+            .post(requestBody)
+            .build()
+
+        try {
+            awaitResponse(request, streamClient).use { response ->
+                if (!response.isSuccessful) {
+                    val rawBody = response.body?.string().orEmpty()
+                    val snippet = rawBody.take(300)
+                    AsisLog.w("Gemini stream HTTP ${response.code} ($model): $snippet")
+                    if (response.code == 400 && thinkingLevel != null && snippet.contains("thinking", ignoreCase = true)) {
+                        return@withContext AttemptResult.RetryWithoutThinking
+                    }
+                    if (response.code == 400 && tools != null &&
+                        (snippet.contains("tool", ignoreCase = true) || snippet.contains("function", ignoreCase = true))
+                    ) {
+                        return@withContext AttemptResult.RetryWithoutTools
+                    }
+                    val kind = classifyHttpError(response.code, snippet)
+                    val parsedErr = runCatching { json.decodeFromString<GenerateContentResponse>(rawBody).error?.message }.getOrNull()
+                    return@withContext AttemptResult.Done(
+                        CallOutcome(
+                            reply = LlmReply.Error(kind, parsedErr ?: "HTTP ${response.code}: ${snippet.take(120)}"),
+                            httpCode = response.code,
+                            emittedAnyText = emittedText.isNotEmpty()
+                        )
+                    )
+                }
+
+                val source = response.body?.source()
+                    ?: return@withContext AttemptResult.Done(
+                        CallOutcome(
+                            LlmReply.Error(LlmErrorKind.UNKNOWN, "Không đọc được stream phản hồi từ Gemini"),
+                            response.code,
+                            emittedAnyText = emittedText.isNotEmpty()
+                        )
+                    )
+
+                val roundFunctionParts = mutableListOf<PartPayload>()
+                val roundFunctionCalls = mutableListOf<FunctionCallPayload>()
+                var blockedReason: String? = null
+
+                while (!source.exhausted()) {
+                    val line = source.readUtf8Line() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val jsonStr = line.removePrefix("data:").trim()
+                    if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
+                    val chunk = runCatching { json.decodeFromString<GenerateContentResponse>(jsonStr) }.getOrNull() ?: continue
+
+                    val promptBlock = chunk.promptFeedback?.blockReason
+                    if (!promptBlock.isNullOrBlank()) {
+                        blockedReason = "Nội dung bị chặn ($promptBlock)"
+                        break
+                    }
+                    val cand = chunk.candidates?.firstOrNull() ?: continue
+                    if (cand.finishReason == "SAFETY") {
+                        blockedReason = "Phản hồi bị lọc an toàn"
+                        break
+                    }
+                    val parts = cand.content?.parts.orEmpty()
+                    for (part in parts) {
+                        if (part.functionCall != null) {
+                            roundFunctionParts.add(part)
+                            roundFunctionCalls.add(part.functionCall)
+                        } else if (part.thought != true && !part.text.isNullOrEmpty()) {
+                            emittedText.append(part.text)
+                            onTextDelta(part.text)
+                        }
+                    }
+                }
+
+                if (blockedReason != null) {
+                    return@withContext AttemptResult.Done(
+                        CallOutcome(
+                            LlmReply.Error(LlmErrorKind.BLOCKED, blockedReason),
+                            response.code,
+                            emittedAnyText = emittedText.isNotEmpty()
+                        )
+                    )
+                }
+
+                if (roundFunctionCalls.isNotEmpty() && emittedText.isEmpty()) {
+                    return@withContext AttemptResult.ToolCalls(
+                        modelParts = roundFunctionParts,
+                        calls = roundFunctionCalls
+                    )
+                }
+
+                val finalStr = emittedText.toString().trim()
+                if (finalStr.isNotEmpty()) {
+                    AttemptResult.Done(CallOutcome(LlmReply.Text(finalStr), response.code, emittedAnyText = true))
+                } else {
+                    AttemptResult.Done(
+                        CallOutcome(
+                            LlmReply.Error(LlmErrorKind.UNKNOWN, "Gemini trả về nội dung rỗng"),
+                            response.code,
+                            emittedAnyText = false
+                        )
+                    )
+                }
+            }
+        } catch (io: IOException) {
+            if (emittedText.length > 20) {
+                AsisLog.w("Gemini stream interrupted after partial reply (${emittedText.length} chars)", io)
+                AttemptResult.Done(CallOutcome(LlmReply.Text(emittedText.toString().trim()), 200, emittedAnyText = true))
+            } else {
+                AsisLog.w("Gemini stream IOException ($model)", io)
+                AttemptResult.Done(
+                    CallOutcome(
+                        LlmReply.Error(LlmErrorKind.NETWORK, io.message ?: "Lỗi kết nối mạng"),
+                        emittedAnyText = emittedText.isNotEmpty()
+                    )
+                )
+            }
+        } catch (t: Throwable) {
+            if (emittedText.length > 20) {
+                AttemptResult.Done(CallOutcome(LlmReply.Text(emittedText.toString().trim()), 200, emittedAnyText = true))
+            } else {
+                AsisLog.e("Gemini stream unexpected error ($model)", t)
+                AttemptResult.Done(
+                    CallOutcome(
+                        LlmReply.Error(LlmErrorKind.UNKNOWN, t.message ?: "Lỗi không xác định"),
+                        emittedAnyText = emittedText.isNotEmpty()
+                    )
+                )
+            }
+        }
+    }
+
     private suspend fun callModel(
         apiKey: String,
         model: String,
@@ -220,8 +577,8 @@ class GeminiBrain(
         toolExecutor: ToolExecutor?
     ): CallOutcome {
         var workingContents = initialContents
-        var useThinking = true
-        var useTools = tools != null && toolExecutor != null
+        var useThinking = model !in modelsWithoutThinking && thinkingLevelForModel(model) != null
+        var useTools = tools != null && toolExecutor != null && model !in modelsWithoutTools
 
         for (round in 0 until 3) {
             val activeTools = if (useTools) tools else null
@@ -232,12 +589,13 @@ class GeminiBrain(
                     systemText = systemText,
                     contents = workingContents,
                     safetySettings = safetySettings,
-                    includeThinkingConfig = useThinking,
+                    thinkingLevel = if (useThinking) thinkingLevelForModel(model) else null,
                     tools = activeTools
                 )
             ) {
                 is AttemptResult.RetryWithoutThinking -> {
-                    AsisLog.w("Model '$model' rejected thinkingConfig; retrying without it")
+                    AsisLog.w("Model '$model' rejected thinkingConfig; caching and retrying without it")
+                    modelsWithoutThinking.add(model)
                     useThinking = false
                     val retry = executeRequest(
                         apiKey = apiKey,
@@ -245,7 +603,7 @@ class GeminiBrain(
                         systemText = systemText,
                         contents = workingContents,
                         safetySettings = safetySettings,
-                        includeThinkingConfig = false,
+                        thinkingLevel = null,
                         tools = activeTools
                     )
                     if (retry is AttemptResult.ToolCalls && toolExecutor != null) {
@@ -255,7 +613,8 @@ class GeminiBrain(
                     return retry.toOutcome()
                 }
                 is AttemptResult.RetryWithoutTools -> {
-                    AsisLog.w("Model '$model' rejected tools schema; retrying plain text")
+                    AsisLog.w("Model '$model' rejected tools schema; caching and retrying plain text")
+                    modelsWithoutTools.add(model)
                     useTools = false
                     val retry = executeRequest(
                         apiKey = apiKey,
@@ -263,7 +622,7 @@ class GeminiBrain(
                         systemText = systemText,
                         contents = initialContents,
                         safetySettings = safetySettings,
-                        includeThinkingConfig = useThinking,
+                        thinkingLevel = if (useThinking) thinkingLevelForModel(model) else null,
                         tools = null
                     )
                     return retry.toOutcome()
@@ -315,7 +674,7 @@ class GeminiBrain(
         systemText: String,
         contents: List<ContentPayload>,
         safetySettings: List<SafetySetting>?,
-        includeThinkingConfig: Boolean,
+        thinkingLevel: String?,
         tools: List<ToolPayload>?
     ): AttemptResult = withContext(Dispatchers.IO) {
         val payload = GenerateContentRequest(
@@ -326,8 +685,8 @@ class GeminiBrain(
             contents = contents,
             generationConfig = GenerationConfig(
                 temperature = 0.8,
-                maxOutputTokens = 512,
-                thinkingConfig = if (includeThinkingConfig) ThinkingConfig(thinkingBudget = 0) else null
+                maxOutputTokens = MAX_OUTPUT_TOKENS,
+                thinkingConfig = thinkingLevel?.let { ThinkingConfig(thinkingLevel = it) }
             ),
             safetySettings = safetySettings,
             tools = tools
@@ -343,12 +702,12 @@ class GeminiBrain(
             .build()
 
         try {
-            client.newCall(request).execute().use { response ->
+            awaitResponse(request).use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val snippet = rawBody.take(300)
                     AsisLog.w("Gemini HTTP ${response.code} ($model): $snippet")
-                    if (response.code == 400 && includeThinkingConfig && snippet.contains("thinking", ignoreCase = true)) {
+                    if (response.code == 400 && thinkingLevel != null && snippet.contains("thinking", ignoreCase = true)) {
                         return@withContext AttemptResult.RetryWithoutThinking
                     }
                     if (response.code == 400 && tools != null &&
@@ -356,13 +715,7 @@ class GeminiBrain(
                     ) {
                         return@withContext AttemptResult.RetryWithoutTools
                     }
-                    val kind = when {
-                        response.code == 401 || response.code == 403 -> LlmErrorKind.AUTH
-                        response.code == 400 && snippet.contains("API key", ignoreCase = true) -> LlmErrorKind.AUTH
-                        response.code == 429 -> LlmErrorKind.RATE_LIMIT
-                        response.code in 500..599 -> LlmErrorKind.SERVER
-                        else -> LlmErrorKind.UNKNOWN
-                    }
+                    val kind = classifyHttpError(response.code, snippet)
                     val parsedErr = runCatching { json.decodeFromString<GenerateContentResponse>(rawBody).error?.message }.getOrNull()
                     return@withContext AttemptResult.Done(
                         CallOutcome(
@@ -400,6 +753,7 @@ class GeminiBrain(
                 }
 
                 val text = candidateParts
+                    .filter { it.thought != true }
                     .mapNotNull { it.text }
                     .joinToString(" ")
                     .trim()
@@ -421,16 +775,48 @@ class GeminiBrain(
         }
     }
 
+    private fun classifyHttpError(code: Int, snippet: String): LlmErrorKind {
+        return when {
+            code == 401 || code == 403 -> LlmErrorKind.AUTH
+            code == 400 && snippet.contains("API key", ignoreCase = true) -> LlmErrorKind.AUTH
+            code == 429 -> LlmErrorKind.RATE_LIMIT
+            code in 500..599 -> LlmErrorKind.SERVER
+            else -> LlmErrorKind.UNKNOWN
+        }
+    }
+
+    private suspend fun awaitResponse(request: Request, httpClient: OkHttpClient = client): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = httpClient.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
+
     private data class CallOutcome(
         val reply: LlmReply,
-        val httpCode: Int? = null
+        val httpCode: Int? = null,
+        val emittedAnyText: Boolean = false
     ) {
         fun shouldRetrySameModel(): Boolean {
-            return httpCode == 503 || (reply as? LlmReply.Error)?.kind == LlmErrorKind.NETWORK
+            return httpCode in setOf(500, 502, 503, 504) ||
+                (reply as? LlmReply.Error)?.kind == LlmErrorKind.NETWORK
         }
 
         fun shouldTryFallback(): Boolean {
-            return httpCode == 503 || httpCode == 404
+            return httpCode in setOf(404, 429, 500, 502, 503, 504) ||
+                (reply as? LlmReply.Error)?.kind == LlmErrorKind.NETWORK
         }
     }
 
@@ -440,10 +826,13 @@ class GeminiBrain(
         data class ToolCalls(val modelParts: List<PartPayload>, val calls: List<FunctionCallPayload>) : AttemptResult
         data class Done(val outcome: CallOutcome) : AttemptResult
 
-        fun toOutcome(): CallOutcome = when (this) {
+        fun toOutcome(emittedAnyText: Boolean = false): CallOutcome = when (this) {
             is Done -> outcome
             RetryWithoutThinking, RetryWithoutTools, is ToolCalls ->
-                CallOutcome(LlmReply.Error(LlmErrorKind.UNKNOWN, "Lỗi cấu hình model"))
+                CallOutcome(
+                    LlmReply.Error(LlmErrorKind.UNKNOWN, "Lỗi cấu hình model"),
+                    emittedAnyText = emittedAnyText
+                )
         }
     }
 
@@ -501,6 +890,7 @@ class GeminiBrain(
     @Serializable
     private data class PartPayload(
         val text: String? = null,
+        val thought: Boolean? = null,
         val inlineData: InlineDataPayload? = null,
         val functionCall: FunctionCallPayload? = null,
         val functionResponse: FunctionResponsePayload? = null,
@@ -534,7 +924,7 @@ class GeminiBrain(
 
     @Serializable
     private data class ThinkingConfig(
-        val thinkingBudget: Int
+        val thinkingLevel: String
     )
 
     @Serializable
@@ -569,16 +959,53 @@ class GeminiBrain(
 
     companion object {
         const val DEFAULT_MODEL = "gemini-3.1-flash-lite"
-        private const val DEPRECATED_MODEL = "gemini-2.5-flash"
-        private val STATIC_FALLBACK_MODELS = listOf(
-            "gemini-3.8-flash-lite",
-            "gemini-2.5-flash-lite",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
-            "gemini-flash-latest",
+        private const val TOTAL_DEADLINE_MS = 26_000L
+        private const val MIN_RETRY_REMAINING_MS = 7_000L
+        private const val MIN_FALLBACK_REMAINING_MS = 5_000L
+        private const val MAX_OUTPUT_TOKENS = 768
+
+        internal val STATIC_FALLBACK_MODELS = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
             "gemini-flash-lite-latest",
-            "gemini-3.8-flash"
+            "gemini-flash-latest"
         )
+
+        internal fun thinkingLevelForModel(model: String): String? {
+            val low = model.trim().lowercase()
+            return when {
+                low.contains("3.5-flash-lite") ||
+                    low.contains("3.1-flash-lite") ||
+                    low.contains("3.6-flash") ||
+                    low.contains("3-flash") -> "MINIMAL"
+                low.startsWith("gemini-4") ||
+                    low.contains("3.8-flash") ||
+                    low.contains("3.1-pro") ||
+                    low.contains("3-pro") -> "LOW"
+                else -> null
+            }
+        }
+
+        internal fun isDeprecatedOrInvalidModel(model: String): Boolean {
+            val low = model.trim().lowercase()
+            return low == "gemini-3.8-flash-lite" ||
+                low.startsWith("gemini-2.5-") ||
+                low.startsWith("gemini-2.0-") ||
+                low.startsWith("gemini-1.5-")
+        }
+
+        internal fun resolveFallbackCandidates(
+            primaryModel: String,
+            remoteFallbacks: List<String>,
+            cachedModels: List<String> = emptyList()
+        ): List<String> {
+            return (remoteFallbacks + cachedModels + STATIC_FALLBACK_MODELS)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it != primaryModel && !isDeprecatedOrInvalidModel(it) }
+                .distinct()
+                .take(2)
+        }
 
         private val CHILD_SAFETY_SETTINGS = listOf(
             SafetySetting("HARM_CATEGORY_HARASSMENT", "BLOCK_LOW_AND_ABOVE"),

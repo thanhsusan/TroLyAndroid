@@ -175,6 +175,7 @@ private fun SetupScreen() {
         val ttsCode = container.androidTts.languageStatus()
         val sttOk = container.sttProvider.isAvailable()
         val keyOk = !container.secretStore.get(SecretStore.GEMINI_API_KEY).isNullOrBlank()
+        container.settings.migrateDefaultTtsOfflineOnce()
         val providerId = container.settings.ttsProvider.first()
         val voiceId = container.settings.ttsVoice.first()
         val activeTts = if (providerId == FptAiTtsProvider.PROVIDER_ID) {

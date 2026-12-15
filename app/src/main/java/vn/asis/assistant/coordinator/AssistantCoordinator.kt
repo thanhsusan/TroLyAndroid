@@ -3,15 +3,20 @@ package vn.asis.assistant.coordinator
 import android.graphics.Bitmap
 import android.speech.SpeechRecognizer
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -30,6 +35,7 @@ import vn.asis.core.common.MemberProfile
 import vn.asis.core.voice.SttEvent
 import java.io.ByteArrayOutputStream
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AssistantCoordinator(
     private val container: AppContainer,
@@ -43,17 +49,32 @@ class AssistantCoordinator(
     private val _state = MutableStateFlow(AssistantState.IDLE)
     val state: StateFlow<AssistantState> = _state.asStateFlow()
 
+    val isBusy: Boolean
+        get() = _state.value == AssistantState.LISTENING ||
+            _state.value == AssistantState.THINKING ||
+            _state.value == AssistantState.SPEAKING
+
     private var activeJob: Job? = null
     private var sleepJob: Job? = null
     private var summaryJob: Job? = null
     private var activeRunId: Long = 0L
     private val lastGreetByMember = HashMap<Long, Long>()
 
+    private sealed interface ListenAttemptResult {
+        data class Text(val text: String) : ListenAttemptResult
+        data object Empty : ListenAttemptResult
+        data object TimedOut : ListenAttemptResult
+        data class Error(val code: Int, val message: String) : ListenAttemptResult
+    }
+
     fun setInactiveMode() {
         activeRunId++
-        activeJob?.cancel()
+        val prevJob = activeJob
+        activeJob = null
         sleepJob?.cancel()
+        container.sttProvider.stop()
         container.ttsRegistry.stop()
+        prevJob?.cancel()
         _state.value = AssistantState.INACTIVE
         controller.setInactive(true)
         controller.setExpression(Expression.SLEEPY)
@@ -71,7 +92,7 @@ class AssistantCoordinator(
 
     fun onBubbleTap() {
         if (_state.value == AssistantState.INACTIVE || !isMicReady()) {
-            controller.showText("Đang kích hoạt micro…", 5000L)
+            controller.showText("Đang kích hoạt micro…", 4000L)
             requestActivation()
             return
         }
@@ -89,63 +110,31 @@ class AssistantCoordinator(
 
     private fun startListening() {
         val runId = ++activeRunId
-        activeJob?.cancel()
+        val prevJob = activeJob
         sleepJob?.cancel()
+        container.ttsRegistry.stop()
+        container.sttProvider.stop()
         _state.value = AssistantState.LISTENING
         controller.setInactive(false)
         controller.setExpression(Expression.LISTENING)
         onNotificationTextChanged("Đang nghe bạn nói…")
-        controller.showText("Đang chuẩn bị micro…", 5000L)
+        controller.showText("Đang chuẩn bị micro…", null)
 
         activeJob = scope.launch {
             try {
-                var recognizedText: String? = null
-                var errorEvent: SttEvent.Error? = null
-                var finalEmpty = false
-                var lastPartialText = ""
-
-                // Only time out the STT listening phase — never wrap Gemini + TTS playback inside this timeout!
-                val listenCompleted = withTimeoutOrNull(12_000L) {
-                    container.sttProvider.listen(Locale("vi", "VN")).collect { event ->
-                        when (event) {
-                            SttEvent.Ready -> controller.showText("Mình đang nghe…", 5000L)
-                            is SttEvent.Partial -> {
-                                lastPartialText = event.text
-                                controller.showText(event.text, 5000L)
-                            }
-                            is SttEvent.RmsChanged -> controller.setRms(event.rmsDb)
-                            is SttEvent.Final -> {
-                                val text = event.text.trim()
-                                if (text.isEmpty()) {
-                                    finalEmpty = true
-                                } else {
-                                    recognizedText = text
-                                }
-                            }
-                            is SttEvent.Error -> {
-                                errorEvent = event
-                            }
-                        }
-                    }
-                    true
+                if (prevJob != null) {
+                    withTimeoutOrNull(600L) { prevJob.cancelAndJoin() }
                 }
 
-                if (listenCompleted == null && recognizedText == null && errorEvent == null && !finalEmpty) {
-                    container.sttProvider.stop()
-                    if (lastPartialText.isNotBlank()) {
-                        recognizedText = lastPartialText.trim()
-                    } else {
-                        controller.showText("Hết thời gian nghe rồi, bạn chạm lại nhé", 5000L)
+                when (val result = listenOnceWithRetry(12_000L, readyText = "Mình đang nghe…")) {
+                    is ListenAttemptResult.Text -> handleUserText(result.text)
+                    is ListenAttemptResult.Error -> handleSttError(result.code, result.message)
+                    ListenAttemptResult.TimedOut -> {
+                        controller.showText("Hết thời gian nghe rồi, bạn chạm lại nhé", 4000L)
                         setIdle()
-                        return@launch
                     }
-                }
-
-                when {
-                    recognizedText != null -> handleUserText(recognizedText!!)
-                    errorEvent != null -> handleSttError(errorEvent!!.code, errorEvent!!.message)
-                    else -> {
-                        controller.showText("Mình chưa nghe rõ, bạn nói lại nhé", 5000L)
+                    ListenAttemptResult.Empty -> {
+                        controller.showText("Mình chưa nghe rõ, bạn nói lại nhé", 4000L)
                         setIdle()
                     }
                 }
@@ -160,24 +149,120 @@ class AssistantCoordinator(
         }
     }
 
+    private suspend fun listenOnceWithRetry(
+        timeoutMs: Long,
+        readyText: String?
+    ): ListenAttemptResult {
+        var preferOffline = false
+        var retriedBusy = false
+        var retriedOffline = false
+
+        while (true) {
+            when (val res = listenOnce(timeoutMs, preferOffline = preferOffline, readyText = readyText)) {
+                is ListenAttemptResult.Error -> {
+                    if (res.code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && !retriedBusy) {
+                        retriedBusy = true
+                        AsisLog.w("STT recognizer busy, retrying after 250ms")
+                        container.sttProvider.stop()
+                        controller.showText("Đang khởi động lại micro…", null)
+                        delay(250L)
+                        continue
+                    }
+                    if ((res.code == SpeechRecognizer.ERROR_NETWORK ||
+                            res.code == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) && !retriedOffline
+                    ) {
+                        retriedOffline = true
+                        preferOffline = true
+                        AsisLog.w("STT network error (${res.code}), retrying once with preferOffline=true")
+                        controller.showText("Mạng yếu, đang chuyển nhận dạng offline…", null)
+                        delay(150L)
+                        continue
+                    }
+                    return res
+                }
+                else -> return res
+            }
+        }
+    }
+
+    private suspend fun listenOnce(
+        timeoutMs: Long,
+        preferOffline: Boolean,
+        readyText: String?
+    ): ListenAttemptResult {
+        var recognizedText: String? = null
+        var errorEvent: SttEvent.Error? = null
+        var finalEmpty = false
+        var lastPartialText = ""
+
+        // Only time out the STT listening phase — never wrap Gemini + TTS playback inside this timeout!
+        val listenCompleted = withTimeoutOrNull(timeoutMs) {
+            container.sttProvider.listen(Locale("vi", "VN"), preferOffline = preferOffline).collect { event ->
+                when (event) {
+                    SttEvent.Ready -> {
+                        if (readyText != null) controller.showText(readyText, null)
+                    }
+                    is SttEvent.Partial -> {
+                        lastPartialText = event.text
+                        controller.showText(event.text, null)
+                    }
+                    is SttEvent.RmsChanged -> controller.setRms(event.rmsDb)
+                    is SttEvent.Final -> {
+                        val text = event.text.trim()
+                        if (text.isEmpty()) {
+                            finalEmpty = true
+                        } else {
+                            recognizedText = text
+                        }
+                    }
+                    is SttEvent.Error -> {
+                        errorEvent = event
+                    }
+                }
+            }
+            true
+        }
+
+        if (listenCompleted == null && recognizedText == null && errorEvent == null && !finalEmpty) {
+            container.sttProvider.stop()
+            val trimmed = lastPartialText.trim()
+            return if (trimmed.isNotEmpty()) {
+                ListenAttemptResult.Text(trimmed)
+            } else {
+                ListenAttemptResult.TimedOut
+            }
+        }
+
+        return when {
+            recognizedText != null -> ListenAttemptResult.Text(recognizedText!!)
+            errorEvent != null -> ListenAttemptResult.Error(errorEvent!!.code, errorEvent!!.message)
+            else -> ListenAttemptResult.Empty
+        }
+    }
+
     fun startCameraQuestion(capturePhoto: suspend () -> Bitmap?) {
         val runId = ++activeRunId
-        activeJob?.cancel()
+        val prevJob = activeJob
         sleepJob?.cancel()
+        container.sttProvider.stop()
         container.ttsRegistry.stop()
         _state.value = AssistantState.THINKING
         controller.setInactive(false)
         controller.setExpression(Expression.THINKING)
         onNotificationTextChanged("Đang mở Camera hỏi bài…")
-        controller.showText("Hãy hướng camera sau vào trang sách hoặc đồ vật cần hỏi…", 5000L)
+        controller.showText("Hãy hướng camera sau vào trang sách hoặc đồ vật cần hỏi…", null)
 
         activeJob = scope.launch {
             var capturedBitmap: Bitmap? = null
             try {
+                if (prevJob != null) {
+                    withTimeoutOrNull(600L) { prevJob.cancelAndJoin() }
+                }
+
                 delay(800L)
                 capturedBitmap = capturePhoto()
                 if (capturedBitmap == null) {
-                    controller.showText("Không chụp được ảnh từ camera, bạn thử lại nhé", 5000L)
+                    controller.showText("Không chụp được ảnh từ camera, bạn thử lại nhé", 4000L)
                     setIdle()
                     return@launch
                 }
@@ -192,34 +277,12 @@ class AssistantCoordinator(
                 if (isMicReady()) {
                     _state.value = AssistantState.LISTENING
                     controller.setExpression(Expression.LISTENING)
-                    controller.showText("Đã chụp ảnh! Bạn muốn hỏi gì về ảnh này?", 5000L)
+                    controller.showText("Đã chụp ảnh! Bạn muốn hỏi gì về ảnh này?", null)
                     onNotificationTextChanged("Đang nghe câu hỏi về ảnh…")
 
-                    var recognizedText: String? = null
-                    var lastPartialText = ""
-                    val listenCompleted = withTimeoutOrNull(10_000L) {
-                        container.sttProvider.listen(Locale("vi", "VN")).collect { event ->
-                            when (event) {
-                                is SttEvent.Partial -> {
-                                    lastPartialText = event.text
-                                    controller.showText(event.text, 5000L)
-                                }
-                                is SttEvent.RmsChanged -> controller.setRms(event.rmsDb)
-                                is SttEvent.Final -> {
-                                    recognizedText = event.text.trim().ifEmpty { null }
-                                }
-                                is SttEvent.Error -> Unit
-                                SttEvent.Ready -> Unit
-                            }
-                        }
-                        true
-                    }
-                    if (listenCompleted == null && recognizedText == null) {
-                        container.sttProvider.stop()
-                        recognizedText = lastPartialText.trim().ifEmpty { null }
-                    }
-                    if (!recognizedText.isNullOrBlank()) {
-                        question = recognizedText!!
+                    val res = listenOnceWithRetry(10_000L, readyText = null)
+                    if (res is ListenAttemptResult.Text && res.text.isNotBlank()) {
+                        question = res.text
                     }
                 }
 
@@ -257,7 +320,7 @@ class AssistantCoordinator(
     }
 
     private suspend fun buildConversationContext(profile: MemberProfile): ConversationContext {
-        val history = container.chatRepository.recentTurns(profile.id, 20)
+        val history = container.chatRepository.recentTurns(profile.id, 12)
         val memoryNotes = if (profile.id > 0L) {
             container.memoryDao.notes(profile.id, 15).map { it.content }
         } else {
@@ -286,11 +349,33 @@ class AssistantCoordinator(
     private suspend fun handleUserText(text: String, jpegBase64: String? = null) {
         _state.value = AssistantState.THINKING
         controller.setExpression(Expression.THINKING)
-        controller.showText(if (jpegBase64 != null) "📷 $text" else "Bạn: $text", 5000L)
+        controller.showText(if (jpegBase64 != null) "📷 $text" else "Bạn: $text", null)
         onNotificationTextChanged("Đang suy nghĩ câu trả lời…")
 
+        if (!container.isNetworkAvailable()) {
+            val offlineMsg = "Thiết bị đang mất kết nối mạng, bạn kiểm tra Wi-Fi hoặc 4G giúp mình nhé."
+            AsisLog.w("Skipped Gemini call because device network is unavailable")
+            _state.value = AssistantState.ERROR
+            controller.setExpression(Expression.SAD)
+            controller.showText(offlineMsg, null)
+            onNotificationTextChanged("Không có kết nối mạng")
+            speakOfflineAware(offlineMsg)
+            controller.showText(offlineMsg, 4000L)
+            delay(400L)
+            setIdle()
+            return
+        }
+
         val profile = container.profileResolver.currentProfile()
-        val context = buildConversationContext(profile)
+        val context = withContext(Dispatchers.IO) { buildConversationContext(profile) }
+        val useStreamingOfflineTts = jpegBase64 == null &&
+            container.settings.ttsProvider.first() == container.androidTts.id
+
+        if (useStreamingOfflineTts) {
+            handleStreamingTurn(profile, context, text)
+            return
+        }
+
         val reply = when {
             jpegBase64 != null -> container.geminiBrain.replyWithImage(context, text, jpegBase64)
             toolExecutor != null -> container.geminiBrain.replyWithTools(
@@ -305,50 +390,179 @@ class AssistantCoordinator(
         when (reply) {
             is LlmReply.Text -> {
                 val clean = SpeechText.sanitize(reply.text).ifEmpty { reply.text.trim() }
-                container.chatRepository.append(profile.id, ChatTurn.Role.USER, text)
-                container.chatRepository.append(profile.id, ChatTurn.Role.MODEL, clean)
-
-                if (profile.id > 0L) {
-                    summaryJob?.cancel()
-                    summaryJob = scope.launch {
-                        delay(SUMMARY_IDLE_DELAY_MS)
-                        container.memoryManager.summarize(profile.id)
-                    }
-                }
+                persistTurnAndScheduleSummary(profile, text, clean)
 
                 _state.value = AssistantState.SPEAKING
                 controller.setExpression(Expression.SPEAKING)
-                controller.showText(clean, 5000L)
+                controller.showText(clean, null)
                 onNotificationTextChanged("Đang trả lời…")
 
-                container.androidTts.speechRate = container.settings.speechRate.first()
-                container.ttsRegistry.speak(clean)
-
+                speakOfflineAware(clean)
+                controller.showText(clean, 4000L)
                 controller.setExpression(Expression.HAPPY)
                 delay(300L)
                 setIdle()
             }
-            is LlmReply.Error -> {
-                val fallbackMsg = when (reply.kind) {
-                    LlmErrorKind.NO_KEY -> "Bạn chưa nhập khóa Gemini. Nhấn giữ bong bóng rồi chọn Cài đặt để nhập nhé."
-                    LlmErrorKind.NETWORK -> "Mạng đang chập chờn, bạn kiểm tra kết nối giúp mình nhé."
-                    LlmErrorKind.AUTH -> "Khóa Gemini hình như chưa đúng, bạn kiểm tra lại trong Cài đặt nhé."
-                    LlmErrorKind.RATE_LIMIT -> "Mình đang hơi quá tải, chờ một chút rồi hỏi lại nhé."
-                    LlmErrorKind.BLOCKED -> "Chuyện này mình không nói được, mình nói chuyện khác nhé."
-                    LlmErrorKind.SERVER, LlmErrorKind.UNKNOWN -> "Có lỗi xảy ra, bạn thử lại sau nhé."
-                }
-                AsisLog.w("Gemini reply error kind=${reply.kind}: ${reply.message}")
-                _state.value = AssistantState.ERROR
-                controller.setExpression(Expression.SAD)
-                controller.showText(fallbackMsg, 5000L)
-                onNotificationTextChanged("Gặp sự cố kết nối")
+            is LlmReply.Error -> handleErrorReply(reply)
+        }
+    }
 
-                container.androidTts.speechRate = container.settings.speechRate.first()
-                container.ttsRegistry.speak(fallbackMsg)
-                delay(500L)
-                setIdle()
+    private suspend fun handleStreamingTurn(
+        profile: MemberProfile,
+        context: ConversationContext,
+        userText: String
+    ) {
+        container.androidTts.speechRate = container.settings.speechRate.first()
+        val sentenceChannel = Channel<String>(Channel.UNLIMITED)
+        val sentenceBuffer = StringBuilder()
+        val rawFullText = StringBuilder()
+        val firstSentenceTransitioned = AtomicBoolean(false)
+        var lastShownMs = 0L
+
+        coroutineScope {
+            val ttsJob = launch {
+                container.androidTts.speakStreaming(sentenceChannel.receiveAsFlow())
+            }
+
+            val reply = try {
+                container.geminiBrain.replyStreamWithTools(
+                    context = context,
+                    userText = userText,
+                    tools = toolExecutor?.declarations().orEmpty(),
+                    toolExecutor = { call ->
+                        toolExecutor?.execute(call)
+                            ?: """{"ok":false,"error":"Công cụ chưa sẵn sàng"}"""
+                    },
+                    onToolStatus = { toolName ->
+                        if (!firstSentenceTransitioned.get()) {
+                            controller.showText(toolStatusLabel(toolName), null)
+                        }
+                    },
+                    onTextDelta = { delta ->
+                        rawFullText.append(delta)
+                        sentenceBuffer.append(delta)
+
+                        val readySentences = SpeechText.extractReadySentences(sentenceBuffer)
+                        for (sentence in readySentences) {
+                            if (firstSentenceTransitioned.compareAndSet(false, true)) {
+                                _state.value = AssistantState.SPEAKING
+                                controller.setExpression(Expression.SPEAKING)
+                                onNotificationTextChanged("Đang trả lời…")
+                            }
+                            sentenceChannel.trySend(sentence)
+                        }
+
+                        val now = System.currentTimeMillis()
+                        if (readySentences.isNotEmpty() || now - lastShownMs >= 120L) {
+                            lastShownMs = now
+                            val preview = SpeechText.sanitize(rawFullText.toString())
+                            if (preview.isNotEmpty()) {
+                                controller.showText(preview, null)
+                            }
+                        }
+                    }
+                )
+            } catch (ce: CancellationException) {
+                sentenceChannel.close()
+                container.androidTts.stop()
+                ttsJob.cancel()
+                throw ce
+            }
+
+            when (reply) {
+                is LlmReply.Text -> {
+                    val clean = SpeechText.sanitize(reply.text).ifEmpty { reply.text.trim() }
+                    val tail = SpeechText.sanitize(sentenceBuffer.toString())
+                    sentenceBuffer.clear()
+                    if (tail.isNotEmpty()) {
+                        if (firstSentenceTransitioned.compareAndSet(false, true)) {
+                            _state.value = AssistantState.SPEAKING
+                            controller.setExpression(Expression.SPEAKING)
+                            onNotificationTextChanged("Đang trả lời…")
+                        }
+                        sentenceChannel.trySend(tail)
+                    } else if (!firstSentenceTransitioned.get() && clean.isNotEmpty()) {
+                        firstSentenceTransitioned.set(true)
+                        _state.value = AssistantState.SPEAKING
+                        controller.setExpression(Expression.SPEAKING)
+                        onNotificationTextChanged("Đang trả lời…")
+                        sentenceChannel.trySend(clean)
+                    }
+                    sentenceChannel.close()
+
+                    controller.showText(clean, null)
+                    persistTurnAndScheduleSummary(profile, userText, clean)
+                    ttsJob.join()
+
+                    controller.showText(clean, 4000L)
+                    controller.setExpression(Expression.HAPPY)
+                    delay(300L)
+                    setIdle()
+                }
+                is LlmReply.Error -> {
+                    sentenceChannel.close()
+                    container.androidTts.stop()
+                    ttsJob.cancelAndJoin()
+                    handleErrorReply(reply)
+                }
             }
         }
+    }
+
+    private suspend fun persistTurnAndScheduleSummary(
+        profile: MemberProfile,
+        userText: String,
+        assistantCleanText: String
+    ) {
+        withContext(Dispatchers.IO) {
+            container.chatRepository.append(profile.id, ChatTurn.Role.USER, userText)
+            container.chatRepository.append(profile.id, ChatTurn.Role.MODEL, assistantCleanText)
+        }
+        if (profile.id > 0L) {
+            summaryJob?.cancel()
+            summaryJob = scope.launch(Dispatchers.IO) {
+                delay(SUMMARY_IDLE_DELAY_MS)
+                container.memoryManager.summarize(profile.id)
+            }
+        }
+    }
+
+    private suspend fun handleErrorReply(reply: LlmReply.Error) {
+        val fallbackMsg = when (reply.kind) {
+            LlmErrorKind.NO_KEY -> "Bạn chưa nhập khóa Gemini. Nhấn giữ bong bóng rồi chọn Cài đặt để nhập nhé."
+            LlmErrorKind.NETWORK -> "Mạng đang chập chờn, bạn kiểm tra kết nối giúp mình nhé."
+            LlmErrorKind.AUTH -> "Khóa Gemini hình như chưa đúng, bạn kiểm tra lại trong Cài đặt nhé."
+            LlmErrorKind.RATE_LIMIT -> "Mình đang hơi quá tải, chờ một chút rồi hỏi lại nhé."
+            LlmErrorKind.BLOCKED -> "Chuyện này mình không nói được, mình nói chuyện khác nhé."
+            LlmErrorKind.SERVER, LlmErrorKind.UNKNOWN -> "Có lỗi xảy ra, bạn thử lại sau nhé."
+        }
+        AsisLog.w("Gemini reply error kind=${reply.kind}: ${reply.message}")
+        _state.value = AssistantState.ERROR
+        controller.setExpression(Expression.SAD)
+        controller.showText(fallbackMsg, null)
+        onNotificationTextChanged("Gặp sự cố kết nối")
+
+        speakOfflineAware(fallbackMsg)
+        controller.showText(fallbackMsg, 4000L)
+        delay(400L)
+        setIdle()
+    }
+
+    private suspend fun speakOfflineAware(text: String) {
+        container.androidTts.speechRate = container.settings.speechRate.first()
+        if (container.isNetworkAvailable()) {
+            container.ttsRegistry.speak(text)
+        } else {
+            container.androidTts.speak(text)
+        }
+    }
+
+    private fun toolStatusLabel(toolName: String): String = when (toolName) {
+        "get_current_time_and_date" -> "Đang xem ngày giờ…"
+        "get_screen_time_today" -> "Đang kiểm tra thời gian dùng máy…"
+        "send_message_to_parent" -> "Đang gửi tin nhắn cho phụ huynh…"
+        "set_voice_reminder" -> "Đang đặt lời nhắc…"
+        else -> "Đang xử lý yêu cầu…"
     }
 
     private suspend fun handleSttError(code: Int, message: String) {
@@ -368,7 +582,7 @@ class AssistantCoordinator(
         }
         _state.value = AssistantState.ERROR
         controller.setExpression(Expression.SAD)
-        controller.showText(display, 5000L)
+        controller.showText(display, 4000L)
         delay(500L)
         setIdle()
     }
@@ -400,11 +614,11 @@ class AssistantCoordinator(
         try {
             _state.value = AssistantState.SPEAKING
             controller.setExpression(expression)
-            controller.showText(subtitle, 5000L)
+            controller.showText(subtitle, null)
             onNotificationTextChanged(notificationText)
 
-            container.androidTts.speechRate = container.settings.speechRate.first()
-            container.ttsRegistry.speak(spokenText)
+            speakOfflineAware(spokenText)
+            controller.showText(subtitle, 4000L)
 
             delay(300L)
         } finally {

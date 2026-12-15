@@ -51,7 +51,19 @@ class BubbleOverlayController(
     private var speechView: TextView? = null
     private var speechParams: WindowManager.LayoutParams? = null
     private var speechAdded = false
+    private var lastShownText: String = ""
+    private var lastMeasuredW: Int = -1
+    private var lastMeasuredH: Int = -1
+    private var lastSpeechPublishMs: Long = 0L
+    private var pendingText: String? = null
+    private var pendingAutoHideMs: Long? = null
     private val hideSpeechRunnable = Runnable { hideText() }
+    private val flushSpeechRunnable = Runnable {
+        val text = pendingText ?: return@Runnable
+        val autoHide = pendingAutoHideMs
+        pendingText = null
+        applySpeechText(text, autoHide)
+    }
 
     private var menuView: LinearLayout? = null
     private var menuAdded = false
@@ -143,45 +155,81 @@ class BubbleOverlayController(
 
     fun showText(text: String, autoHideMs: Long? = 5000L) {
         mainHandler.post {
-            if (!bubbleAdded) return@post
-            mainHandler.removeCallbacks(hideSpeechRunnable)
-
-            val view = speechView ?: createSpeechView().also { speechView = it }
-            view.text = text
-
-            val maxW = (320 * density).toInt()
-            val widthSpec = android.view.View.MeasureSpec.makeMeasureSpec(maxW, android.view.View.MeasureSpec.AT_MOST)
-            val heightSpec = android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED)
-            view.measure(widthSpec, heightSpec)
-
-            val params = speechParams ?: WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-            }.also { speechParams = it }
-
-            updateSpeechPosition(params, view.measuredWidth, view.measuredHeight)
-
-            try {
-                if (!speechAdded) {
-                    windowManager.addView(view, params)
-                    speechAdded = true
-                } else {
-                    windowManager.updateViewLayout(view, params)
-                }
-            } catch (t: Throwable) {
-                AsisLog.w("Speech bubble update failed", t)
+            if (!bubbleAdded) {
+                mainHandler.removeCallbacks(flushSpeechRunnable)
+                pendingText = null
+                return@post
             }
+            val now = android.os.SystemClock.uptimeMillis()
+            val elapsed = now - lastSpeechPublishMs
+            if (!speechAdded || autoHideMs != null || elapsed >= SPEECH_THROTTLE_MS) {
+                mainHandler.removeCallbacks(flushSpeechRunnable)
+                pendingText = null
+                applySpeechText(text, autoHideMs)
+            } else {
+                pendingText = text
+                pendingAutoHideMs = autoHideMs
+                mainHandler.removeCallbacks(flushSpeechRunnable)
+                mainHandler.postDelayed(flushSpeechRunnable, SPEECH_THROTTLE_MS - elapsed)
+            }
+        }
+    }
 
+    private fun applySpeechText(text: String, autoHideMs: Long?) {
+        if (!bubbleAdded) return
+        lastSpeechPublishMs = android.os.SystemClock.uptimeMillis()
+        mainHandler.removeCallbacks(hideSpeechRunnable)
+
+        if (speechAdded && text == lastShownText) {
             if (autoHideMs != null && autoHideMs > 0) {
                 mainHandler.postDelayed(hideSpeechRunnable, autoHideMs)
             }
+            return
+        }
+        lastShownText = text
+
+        val view = speechView ?: createSpeechView().also { speechView = it }
+        view.text = text
+
+        val maxW = (320 * density).toInt()
+        val widthSpec = android.view.View.MeasureSpec.makeMeasureSpec(maxW, android.view.View.MeasureSpec.AT_MOST)
+        val heightSpec = android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED)
+        view.measure(widthSpec, heightSpec)
+
+        val params = speechParams ?: WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }.also { speechParams = it }
+
+        val measuredW = view.measuredWidth
+        val measuredH = view.measuredHeight
+
+        try {
+            if (!speechAdded) {
+                updateSpeechPosition(params, measuredW, measuredH)
+                windowManager.addView(view, params)
+                speechAdded = true
+                lastMeasuredW = measuredW
+                lastMeasuredH = measuredH
+            } else if (measuredW != lastMeasuredW || measuredH != lastMeasuredH) {
+                updateSpeechPosition(params, measuredW, measuredH)
+                windowManager.updateViewLayout(view, params)
+                lastMeasuredW = measuredW
+                lastMeasuredH = measuredH
+            }
+        } catch (t: Throwable) {
+            AsisLog.w("Speech bubble update failed", t)
+        }
+
+        if (autoHideMs != null && autoHideMs > 0) {
+            mainHandler.postDelayed(hideSpeechRunnable, autoHideMs)
         }
     }
 
@@ -356,6 +404,11 @@ class BubbleOverlayController(
 
     private fun hideTextInternal() {
         mainHandler.removeCallbacks(hideSpeechRunnable)
+        mainHandler.removeCallbacks(flushSpeechRunnable)
+        pendingText = null
+        lastShownText = ""
+        lastMeasuredW = -1
+        lastMeasuredH = -1
         val view = speechView ?: return
         if (!speechAdded) return
         try {
@@ -480,5 +533,9 @@ class BubbleOverlayController(
             windowManager.defaultDisplay.getMetrics(dm)
             dm.widthPixels to dm.heightPixels
         }
+    }
+
+    companion object {
+        private const val SPEECH_THROTTLE_MS = 100L
     }
 }
