@@ -1,9 +1,11 @@
 package vn.asis.core.brain
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -89,8 +91,19 @@ class GeminiBrain(
                 AsisLog.i("Gemini listModels loaded ${models.size} models")
                 models
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             AsisLog.w("Gemini listModels failed", t)
+            emptyList()
+        }
+    }
+
+    private suspend fun dynamicFallbackModels(deadlineMs: Long): List<String> {
+        if (cachedModels.isNotEmpty()) return cachedModels
+        return if ((deadlineMs - System.currentTimeMillis()) > MIN_FALLBACK_REMAINING_MS + 3_000L) {
+            withTimeoutOrNull(2_500L) { listAvailableModels() }.orEmpty()
+        } else {
             emptyList()
         }
     }
@@ -173,7 +186,8 @@ class GeminiBrain(
 
         if (primaryOutcome.shouldTryFallback()) {
             val remoteFallbacks = fallbackModelsProvider()
-            val candidates = resolveFallbackCandidates(primaryModel, remoteFallbacks, cachedModels)
+            val dynamicModels = dynamicFallbackModels(deadlineMs)
+            val candidates = resolveFallbackCandidates(primaryModel, remoteFallbacks, dynamicModels)
             var lastOutcome = primaryOutcome
             for (candidate in candidates) {
                 if ((deadlineMs - System.currentTimeMillis()) <= MIN_FALLBACK_REMAINING_MS) break
@@ -294,7 +308,8 @@ class GeminiBrain(
 
         if (primaryOutcome.shouldTryFallback()) {
             val remoteFallbacks = fallbackModelsProvider()
-            val candidates = resolveFallbackCandidates(primaryModel, remoteFallbacks, cachedModels)
+            val dynamicModels = dynamicFallbackModels(deadlineMs)
+            val candidates = resolveFallbackCandidates(primaryModel, remoteFallbacks, dynamicModels)
 
             var lastOutcome = primaryOutcome
             for (candidate in candidates) {
@@ -365,6 +380,10 @@ class GeminiBrain(
                     if (retry is AttemptResult.ToolCalls && toolExecutor != null) {
                         onToolStatus?.invoke(retry.calls.first().name)
                         workingContents = appendToolRound(workingContents, retry.modelParts, retry.calls, toolExecutor)
+                        if (emittedText.isNotEmpty() && !emittedText.last().isWhitespace()) {
+                            emittedText.append(' ')
+                            onTextDelta(" ")
+                        }
                         continue
                     }
                     return retry.toOutcome(emittedAnyText = emittedText.isNotEmpty())
@@ -388,13 +407,21 @@ class GeminiBrain(
                 }
                 is AttemptResult.ToolCalls -> {
                     if (toolExecutor == null || round >= 2) {
-                        return CallOutcome(
-                            LlmReply.Error(LlmErrorKind.UNKNOWN, "Vượt quá số lượt gọi công cụ cho phép"),
-                            emittedAnyText = emittedText.isNotEmpty()
-                        )
+                        return if (emittedText.isNotBlank()) {
+                            CallOutcome(LlmReply.Text(emittedText.toString().trim()), 200, emittedAnyText = true)
+                        } else {
+                            CallOutcome(
+                                LlmReply.Error(LlmErrorKind.UNKNOWN, "Vượt quá số lượt gọi công cụ cho phép"),
+                                emittedAnyText = emittedText.isNotEmpty()
+                            )
+                        }
                     }
                     onToolStatus?.invoke(outcome.calls.first().name)
                     workingContents = appendToolRound(workingContents, outcome.modelParts, outcome.calls, toolExecutor)
+                    if (emittedText.isNotEmpty() && !emittedText.last().isWhitespace()) {
+                        emittedText.append(' ')
+                        onTextDelta(" ")
+                    }
                 }
                 is AttemptResult.Done -> return outcome.outcome
             }
@@ -476,7 +503,7 @@ class GeminiBrain(
                         )
                     )
 
-                val roundFunctionParts = mutableListOf<PartPayload>()
+                val roundModelParts = mutableListOf<PartPayload>()
                 val roundFunctionCalls = mutableListOf<FunctionCallPayload>()
                 var blockedReason: String? = null
 
@@ -500,9 +527,10 @@ class GeminiBrain(
                     val parts = cand.content?.parts.orEmpty()
                     for (part in parts) {
                         if (part.functionCall != null) {
-                            roundFunctionParts.add(part)
+                            roundModelParts.add(part)
                             roundFunctionCalls.add(part.functionCall)
                         } else if (part.thought != true && !part.text.isNullOrEmpty()) {
+                            roundModelParts.add(part)
                             emittedText.append(part.text)
                             onTextDelta(part.text)
                         }
@@ -519,9 +547,9 @@ class GeminiBrain(
                     )
                 }
 
-                if (roundFunctionCalls.isNotEmpty() && emittedText.isEmpty()) {
+                if (roundFunctionCalls.isNotEmpty()) {
                     return@withContext AttemptResult.ToolCalls(
-                        modelParts = roundFunctionParts,
+                        modelParts = roundModelParts,
                         calls = roundFunctionCalls
                     )
                 }
@@ -539,6 +567,8 @@ class GeminiBrain(
                     )
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (io: IOException) {
             if (emittedText.length > 20) {
                 AsisLog.w("Gemini stream interrupted after partial reply (${emittedText.length} chars)", io)
@@ -766,6 +796,8 @@ class GeminiBrain(
                     )
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (io: IOException) {
             AsisLog.w("Gemini network IOException ($model)", io)
             AttemptResult.Done(CallOutcome(LlmReply.Error(LlmErrorKind.NETWORK, io.message ?: "Lỗi kết nối mạng")))

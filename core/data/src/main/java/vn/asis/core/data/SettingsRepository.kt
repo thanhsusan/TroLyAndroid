@@ -245,10 +245,14 @@ class SettingsRepository(context: Context) {
         }
     }
 
-    suspend fun migrateDefaultTtsOfflineOnce() {
+    suspend fun migrateDefaultTtsOfflineOnce(hasFptApiKey: Boolean = false) {
         store.edit { prefs ->
             if (prefs[KEY_TTS_DEFAULT_MIGRATED_V2] != true) {
-                prefs[KEY_TTS_PROVIDER] = DEFAULT_TTS_PROVIDER
+                val current = prefs[KEY_TTS_PROVIDER]
+                val keepFpt = current == "fpt_ai" && hasFptApiKey
+                if (!keepFpt) {
+                    prefs[KEY_TTS_PROVIDER] = DEFAULT_TTS_PROVIDER
+                }
                 prefs[KEY_TTS_DEFAULT_MIGRATED_V2] = true
             }
         }

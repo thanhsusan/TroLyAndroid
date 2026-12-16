@@ -166,20 +166,55 @@ class AssistantService : LifecycleService() {
         screenTimeMonitor.start()
 
         lifecycleScope.launch(Dispatchers.IO) {
-            container.settings.migrateDefaultTtsOfflineOnce()
+            val hasFptKey = !container.secretStore.get(SecretStore.FPT_API_KEY).isNullOrBlank()
+            container.settings.migrateDefaultTtsOfflineOnce(hasFptApiKey = hasFptKey)
         }
 
         val cm = getSystemService(ConnectivityManager::class.java)
         if (cm != null) {
             connectivityManager = cm
             val cb = object : ConnectivityManager.NetworkCallback() {
+                @Volatile
+                private var lastNetwork: Network? = null
+
+                @Volatile
+                private var lastSignature: Int = 0
+
+                private fun capabilitiesSignature(caps: NetworkCapabilities): Int {
+                    var sig = 0
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) sig = sig or 1
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) sig = sig or 2
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) sig = sig or 4
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) sig = sig or 8
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) sig = sig or 16
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) sig = sig or 32
+                    return sig
+                }
+
                 override fun onAvailable(network: Network) {
-                    AsisLog.d("Network available; evicting stale HTTP connections")
-                    appContainer.onNetworkChanged()
+                    if (network != lastNetwork) {
+                        lastNetwork = network
+                        AsisLog.d("Network available; evicting stale HTTP connections")
+                        appContainer.onNetworkChanged()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (network == lastNetwork) {
+                        lastNetwork = null
+                        lastSignature = 0
+                        AsisLog.d("Active network lost; evicting stale HTTP connections")
+                        appContainer.onNetworkChanged()
+                    }
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    appContainer.onNetworkChanged()
+                    val sig = capabilitiesSignature(networkCapabilities)
+                    if (network != lastNetwork || sig != lastSignature) {
+                        lastNetwork = network
+                        lastSignature = sig
+                        appContainer.onNetworkChanged()
+                    }
                 }
             }
             val req = NetworkRequest.Builder()

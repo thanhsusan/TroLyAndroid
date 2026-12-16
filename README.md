@@ -6,13 +6,13 @@ Trợ lý AI tiếng Việt chạy nền trên Android (bong bóng nổi, giọn
 
 ## 1. Quản lý toàn bộ dự án trên tài khoản GitHub `thanhsusan`
 
-Thư mục `c:\AI_ASIS` là nơi làm việc chính gồm 3 dự án tách biệt hoàn toàn trên GitHub (không trùng lặp lịch sử Git):
+Thư mục `D:\Workspaces\AI_ASIS` là nơi làm việc chính gồm 3 dự án tách biệt hoàn toàn trên GitHub (không trùng lặp lịch sử Git):
 
 | Dự án | Thư mục cục bộ | Kho GitHub | Chức năng cập nhật |
 |---|---|---|---|
-| **ASIS Trợ Lý (Android)** | `c:\AI_ASIS\` | `thanhsusan/TroLyAndroid` | `remote/config.json` + `remote/version.json` + APK 1 chạm |
-| **Lịch Gia Đình Widget (Android)** | `c:\AI_ASIS\LichGiaDinhWidget\` | `thanhsusan/LichGiaDinhWidget` | `remote/config.json` + `remote/version.json` + APK 1 chạm |
-| **Lịch Gia Đình (iOS)** | `c:\AI_ASIS\LichGiaDinh-iOS\` | `thanhsusan/LichGiaDinh-iOS` | GitHub Actions đóng gói `.ipa` + Release `ios-v*` |
+| **ASIS Trợ Lý (Android)** | `D:\Workspaces\AI_ASIS\` | `thanhsusan/TroLyAndroid` | `remote/config.json` + `remote/version.json` + APK 1 chạm |
+| **Lịch Gia Đình Widget (Android)** | `D:\Workspaces\AI_ASIS\LichGiaDinhWidget\` | `thanhsusan/LichGiaDinhWidget` | `remote/config.json` + `remote/version.json` + APK 1 chạm |
+| **Lịch Gia Đình (iOS)** | `D:\Workspaces\AI_ASIS\LichGiaDinh-iOS\` | `thanhsusan/LichGiaDinh-iOS` | GitHub Actions đóng gói `.ipa` + Release `ios-v*` |
 
 Kiểm tra nhanh trạng thái cả 3 dự án bất kỳ lúc nào bằng lệnh:
 ```powershell

@@ -1,0 +1,16 @@
+{
+  "protect-keystore": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./hooks/protect_keystore.ps1",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

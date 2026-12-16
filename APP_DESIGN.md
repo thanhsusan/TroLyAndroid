@@ -441,7 +441,7 @@ Khi một phiên trò chuyện kết thúc (sau khoảng 2 phút không có tư�
 ## 13. Cấu trúc thư mục dự án dự kiến
 
 ```text
-c:\AI_ASIS\
+D:\Workspaces\AI_ASIS\
 ├── APP_DESIGN.md
 ├── settings.gradle.kts
 ├── build.gradle.kts

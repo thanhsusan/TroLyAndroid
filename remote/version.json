@@ -1,7 +1,7 @@
 {
-    "versionCode":  2,
-    "versionName":  "1.1.0",
-    "apkUrl":  "https://github.com/thanhsusan/TroLyAndroid/releases/download/v1.1.0/TroLyAndroid-v1.1.0.apk",
-    "releaseNotes":  "v1.1.0: Siết chặt bảo mật Trẻ em (PIN mặc định 0000, chặn tắt trợ lý ở chế độ Trẻ em, giữ an toàn khi che camera, tùy chọn khóa Cài đặt hệ thống); Nâng cấp AI với Gia sư Camera Vision và Function Calling; Thêm xuất CSV Thống kê 7 ngày, tự dọn SQLite 90 ngày, bộ Unit Tests \u0026 GitHub Actions CI.",
+    "versionCode":  3,
+    "versionName":  "1.2.0",
+    "apkUrl":  "https://github.com/thanhsusan/TroLyAndroid/releases/download/v1.2.0/TroLyAndroid-v1.2.0.apk",
+    "releaseNotes":  "v1.2.0: Giảm giật lag UI và tối ưu luồng nền; hỗ trợ Gemini SSE Streaming + đọc cuốn chiếu Android TTS offline; ổn định mạng, STT offline fallback; khắc phục lỗi xử lý tool-call khi stream, hủy coroutine sạch và giữ nguyên cấu hình FPT.AI khi đã có API key.",
     "mandatory":  false
 }

@@ -13,31 +13,29 @@ class FacePipeline(
     private val detector: FaceDetectorWrapper
 ) {
 
-    suspend fun process(bitmap: Bitmap): FaceSample? {
+    suspend fun process(bitmap: Bitmap): FaceSample? = withContext(Dispatchers.Default) {
         val targetSize = embedder.inputSize()
-        val face = detector.detectLargest(bitmap) ?: return null
-        return withContext(Dispatchers.Default) {
-            val aligned = FaceAligner.align(bitmap, face, targetSize)
-            try {
-                val meanLuma = computeMeanLuma(aligned)
-                val embedding = embedder.embed(aligned)
-                val thumbBytes = ByteArrayOutputStream().use { out ->
-                    aligned.compress(Bitmap.CompressFormat.JPEG, 80, out)
-                    out.toByteArray()
-                }
-                val quality = face.boundingBox.width().toFloat() / bitmap.width.coerceAtLeast(1).toFloat()
-                FaceSample(
-                    embedding = embedding,
-                    meanLuma = meanLuma,
-                    quality = quality,
-                    eulerY = face.headEulerAngleY,
-                    eulerZ = face.headEulerAngleZ,
-                    faceFound = true,
-                    thumbnailJpeg = thumbBytes
-                )
-            } finally {
-                aligned.recycle()
+        val face = detector.detectLargest(bitmap) ?: return@withContext null
+        val aligned = FaceAligner.align(bitmap, face, targetSize)
+        try {
+            val meanLuma = computeMeanLuma(aligned)
+            val embedding = embedder.embed(aligned)
+            val thumbBytes = ByteArrayOutputStream().use { out ->
+                aligned.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                out.toByteArray()
             }
+            val quality = face.boundingBox.width().toFloat() / bitmap.width.coerceAtLeast(1).toFloat()
+            FaceSample(
+                embedding = embedding,
+                meanLuma = meanLuma,
+                quality = quality,
+                eulerY = face.headEulerAngleY,
+                eulerZ = face.headEulerAngleZ,
+                faceFound = true,
+                thumbnailJpeg = thumbBytes
+            )
+        } finally {
+            aligned.recycle()
         }
     }
 
